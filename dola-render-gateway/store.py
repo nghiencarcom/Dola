@@ -26,6 +26,8 @@ def _configure_sqlite_connection(conn: sqlite3.Connection):
         try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("PRAGMA cache_size=-32000")
             conn.commit()
             return
         except sqlite3.OperationalError as exc:
@@ -928,7 +930,7 @@ class TaskStore:
         )
 
     def ensure_user_key(
-        self, owner_id: str, name: str = "Seedance API", owner_email: str = ""
+        self, owner_id: str, name: str = "Muse & Flow API", owner_email: str = ""
     ) -> dict | None:
         """Atomically create a user's first personal key, without recreating revoked keys."""
         now = time.time()
@@ -954,7 +956,7 @@ class TaskStore:
                 "INSERT INTO api_keys (key,name,enabled,created_at,last_used_at,"
                 "daily_limit,concurrency_limit,allowed_durations,expires_at,owner_id,owner_email) "
                 "VALUES (?,?,1,?,0,0,0,?,0,?,?)",
-                (key, name or "Seedance API", now, allowed, owner_id, clean_email),
+                (key, name or "Muse & Flow API", now, allowed, owner_id, clean_email),
             )
             row = self._conn.execute(
                 "SELECT * FROM api_keys WHERE key=?", (key,)

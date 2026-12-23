@@ -9,12 +9,25 @@ cookie. Passwords, TOTP secrets and cookie values never go into this file.
 import json
 import os
 import re
+import threading
 import uuid
 from pathlib import Path
 
 
 PROFILE_IDENTITY_FILENAME = "DolaProfileIdentity.json"
 EMAIL_RE = re.compile(r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}", re.I)
+
+_IDENTITY_CACHE_LOCK = threading.Lock()
+_IDENTITY_CACHE: dict[str, tuple[tuple[tuple[int, int] | None, tuple[int, int] | None], str]] = {}
+_IDENTITY_CACHE_MAX_ENTRIES = 4096
+
+
+def _stat_signature(path: Path) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
 
 
 def canonical_google_email(value: str) -> str:
@@ -77,10 +90,24 @@ def _email_from_marker(profile_dir: Path) -> str:
 def read_google_profile_email(profile_dir: str | Path) -> str:
     """Read the non-secret Google identity persisted by Chromium/profile flow."""
     profile_path = Path(profile_dir)
+    cache_key = str(profile_path)
+    stat_key = (
+        _stat_signature(profile_path / "Default" / "Preferences"),
+        _stat_signature(profile_path / PROFILE_IDENTITY_FILENAME),
+    )
+    with _IDENTITY_CACHE_LOCK:
+        cached = _IDENTITY_CACHE.get(cache_key)
+        if cached is not None and cached[0] == stat_key:
+            return cached[1]
     # Preferences contains Google's canonical displayed address. Prefer it so
     # Gmail dot aliases are visible to the operator instead of being hidden by
     # the normalized input stored in pool_usage.db.
-    return _email_from_preferences(profile_path) or _email_from_marker(profile_path)
+    email = _email_from_preferences(profile_path) or _email_from_marker(profile_path)
+    with _IDENTITY_CACHE_LOCK:
+        if len(_IDENTITY_CACHE) >= _IDENTITY_CACHE_MAX_ENTRIES:
+            _IDENTITY_CACHE.clear()
+        _IDENTITY_CACHE[cache_key] = (stat_key, email)
+    return email
 
 
 def save_google_profile_identity(profile_dir: str | Path, email: str) -> bool:
@@ -116,6 +143,8 @@ def save_google_profile_identity(profile_dir: str | Path, email: str) -> bool:
             os.chmod(target, 0o600)
         except OSError:
             pass
+        with _IDENTITY_CACHE_LOCK:
+            _IDENTITY_CACHE.pop(str(profile_path), None)
         return True
     finally:
         try:

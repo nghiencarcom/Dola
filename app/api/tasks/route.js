@@ -81,6 +81,8 @@ function normalizeTask(row, includeOwnerId = false, ownerEmailsById = null) {
     : "none";
   const ownerId = includeOwnerId ? String(row?.owner_id || row?.ownerId || "").trim().toLowerCase() : "";
   const ownerEmail = includeOwnerId && ownerId && ownerEmailsById ? ownerEmailsById.get(ownerId) || "" : "";
+  const conversationId = String(row?.conversation_id || row?.conversationId || "").trim();
+  const validConversationId = /^\d{6,80}$/.test(conversationId) ? conversationId : null;
   return {
     id: String(row?.id || ""),
     status,
@@ -95,7 +97,8 @@ function normalizeTask(row, includeOwnerId = false, ownerEmailsById = null) {
     finishedAt: toIsoTimestamp(row?.finished_at || row?.finishedAt),
     updatedAt: toIsoTimestamp(row?.updated_at || row?.updatedAt),
     videoUrl: row?.video_url || row?.videoUrl || null,
-    chatUrl: row?.chat_url || row?.chatUrl || null,
+    conversationId: validConversationId,
+    chatUrl: row?.chat_url || row?.chatUrl || (validConversationId ? `https://www.dola.com/chat/${validConversationId}` : null),
     error,
     // Older Gateway rows recorded a polling timeout without a failure code;
     // classify that known error so the queue explains why recreate is useful.

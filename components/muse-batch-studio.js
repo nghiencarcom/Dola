@@ -28,17 +28,21 @@ import Image from "next/image";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { createHistoryRequestCoordinator } from "@/lib/history-request-coordinator";
+import {
+  CLIENT_MAX_RAW_INPUT_BYTES,
+  compressReferenceImageFiles,
+} from "@/lib/client-reference-image-compression";
 
 const ACTIVE_STATUSES = new Set(["queued", "submitting", "processing"]);
 const RECREATABLE_STATUSES = new Set(["failed", "cancelled", "completed"]);
 const RATIOS = ["9:16", "16:9", "1:1", "4:3", "3:4"];
-const DURATIONS = [5, 10, 15];
+const DURATIONS = Array.from({ length: 26 }, (_, index) => index + 5);
 const MAX_MUSE_PROMPT_CHARS = 12000;
 const IMAGE_HISTORY_PAGE_SIZE = 200;
 const FLOW_IMAGE_MODELS = [
-  { value: "flow-nano-banana-pro", label: "Nano Banana Pro" },
-  { value: "flow-nano-banana-2-lite", label: "Nano Banana 2 Lite" },
+  { value: "flow-nano-banana-3", label: "Nano Banana 3" },
   { value: "flow-nano-banana-2-1", label: "Nano Banana 2.1" },
+  { value: "flow-nano-banana-2-lite", label: "Nano Banana 2 Lite" },
 ];
 
 function splitFlowPrompts(value) {
@@ -52,7 +56,12 @@ function flowModelLabel(model) {
   return FLOW_IMAGE_MODELS.find((item) => item.value === model)?.label || "Google Flow";
 }
 
+function isMuseVideoRefusal(job) {
+  return job?.status === "failed" && ["MUSE_VIDEO_SAFETY_BLOCKED", "MUSE_VIDEO_REFUSED"].includes(job.failure_code);
+}
+
 function canRetryMuseJob(job) {
+  if (isMuseVideoRefusal(job)) return false;
   if (job?.failure_code === "MUSE_RENDER_PENDING_NO_THREAD") return false;
   if (job?.media_type !== "video") return true;
   return DURATIONS.includes(Number(job?.duration || 10));
@@ -493,7 +502,7 @@ function mergeMuseJobSnapshot(currentJobs, incomingJobs, retrySourceByTaskId, de
 export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType = "image", historyOnly = false, onOpenQueue, onCreateSimilar, onQueueActionConsumed, queueAction = "", onMaiVideoUsageRefresh, videoProviderPicker, embedded = false, targetJobId = "", targetOwnerId = "" }) {
   const [promptDrafts, setPromptDrafts] = useState({ image: "", video: "" });
   const [imageProvider, setImageProvider] = useState("muse");
-  const [flowModel, setFlowModel] = useState("flow-nano-banana-2-1");
+  const [flowModel, setFlowModel] = useState("flow-nano-banana-3");
   const [duration, setDuration] = useState(10);
   const [ratio, setRatio] = useState("9:16");
   const [referenceImageMode, setReferenceImageMode] = useState("none");
@@ -512,6 +521,7 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
   const [flowJobs, setFlowJobs] = useState([]);
   const [imageHistoryPage, setImageHistoryPage] = useState(0);
   const [imageHistoryTotal, setImageHistoryTotal] = useState(0);
+  const [imageHistoryActiveTotal, setImageHistoryActiveTotal] = useState(null);
   const [imageHistoryLegacy, setImageHistoryLegacy] = useState(false);
   const [providerAccounts, setProviderAccounts] = useState([]);
   const [providerAccountsLoading, setProviderAccountsLoading] = useState(false);
@@ -523,6 +533,13 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
   const [historyProviderFilter, setHistoryProviderFilter] = useState("all");
   const [historyStatusFilter, setHistoryStatusFilter] = useState("all");
   const [historySearch, setHistorySearch] = useState("");
+  const [debouncedHistorySearch, setDebouncedHistorySearch] = useState("");
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedHistorySearch(historySearch.trim());
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [historySearch]);
   const [selection, setSelection] = useState({ mediaType, ids: [] });
   const [loadingJobs, setLoadingJobs] = useState(false);
   const [historyLoaded, setHistoryLoaded] = useState(false);
@@ -577,12 +594,12 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
       if (!historyOnly && mediaType === "image") {
         const params = new URLSearchParams({ limit: String(IMAGE_HISTORY_PAGE_SIZE), offset: String(imageHistoryPage * IMAGE_HISTORY_PAGE_SIZE) });
         if (isAdmin && ownerFilter !== "all") params.set("owner_id", ownerFilter);
+        if (historyProviderFilter !== "all") params.set("provider", historyProviderFilter);
+        if (historyStatusFilter !== "all") params.set("status", historyStatusFilter);
+        if (debouncedHistorySearch) params.set("search", debouncedHistorySearch);
         const response = await fetch(`/api/image-history?${params}`, { cache: "no-store", headers, signal: AbortSignal.timeout(45000) });
         const payload = await readJson(response);
         if (!coordinator.isCurrent(requestId)) return;
-        if (Number(payload.image_credits_settled || 0) > 0 || Number(payload.seedance_credits_settled || 0) > 0) {
-          void onMaiVideoUsageRefresh?.();
-        }
         setHistoryLoaded(true);
         setHistoryLoadError("");
         const items = Array.isArray(payload.items) ? payload.items : [];
@@ -590,6 +607,12 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
         setFlowJobs(items.filter((item) => item.source === "flow" && item.job && !deletedJobIdsRef.current.has(String(item.job.id))).map((item) => item.job));
         const total = Math.max(0, Number(payload.total) || 0);
         setImageHistoryTotal(total);
+        const activeTotalRaw = payload.active_total;
+        setImageHistoryActiveTotal(
+          activeTotalRaw !== undefined && activeTotalRaw !== null && Number.isFinite(Number(activeTotalRaw))
+            ? Math.max(0, Number(activeTotalRaw))
+            : null,
+        );
         setImageHistoryLegacy(Boolean(payload.legacy));
         setOwners(Array.isArray(payload.owners) ? payload.owners : []);
         const lastPage = Math.max(0, Math.ceil(total / IMAGE_HISTORY_PAGE_SIZE) - 1);
@@ -605,9 +628,6 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
       const response = await fetch(`/api/muse/jobs?${params.toString()}`, { cache: "no-store", headers, signal: AbortSignal.timeout(45000) });
       const payload = await readJson(response);
       if (!coordinator.isCurrent(requestId)) return;
-      if (Number(payload.image_credits_settled || 0) > 0 || Number(payload.seedance_credits_settled || 0) > 0) {
-        void onMaiVideoUsageRefresh?.();
-      }
       setHistoryLoaded(true);
       setHistoryLoadError("");
       setJobs((current) => mergeMuseJobSnapshot(
@@ -629,7 +649,7 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
       coordinator.finish();
       if (coordinator.isCurrent(requestId)) setLoadingJobs(false);
     }
-  }, [headers, historyOnly, imageHistoryPage, isAdmin, mediaType, onMaiVideoUsageRefresh, ownerFilter, readJson, targetOwnerId]);
+  }, [debouncedHistorySearch, headers, historyOnly, historyProviderFilter, historyStatusFilter, imageHistoryPage, isAdmin, mediaType, ownerFilter, readJson, targetOwnerId]);
 
   const loadFlowJobs = useCallback(async ({ quiet = false } = {}) => {
     if (!quiet) setLoadingFlowJobs(true);
@@ -748,9 +768,15 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
   const flowPrompts = useMemo(() => splitFlowPrompts(promptText), [promptText]);
   const activePromptCount = isFlowImage ? flowPrompts.length : (prompt ? 1 : 0);
   const activePromptLimit = MAX_MUSE_PROMPT_CHARS;
-  const museAccountCount = providerAccounts.filter((account) => (
+  const museAccounts = providerAccounts.filter((account) => (
     account?.muse_enabled !== false && account?.muse_login_ok !== false
+  ));
+  const museAccountCount = museAccounts.filter((account) => (
+    mediaType !== "video" || account.muse_video_enabled !== false
   )).length;
+  const nextVideoReset = Math.min(...providerAccounts
+    .map((account) => Number(account.muse_video_cooldown_until))
+    .filter((until) => until > 0));
   const flowEnabledAccountCount = providerAccounts.filter((account) => account?.flow_enabled === true).length;
   const flowAccountCount = providerAccounts.filter((account) => (
     account?.flow_enabled === true && account?.flow_login_ok === true
@@ -763,8 +789,10 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
       ? `Không kiểm tra được tài khoản ${selectedProviderLabel}. ${providerAccountsError}`
       : selectedProviderAccountCount === 0 && isFlowImage && flowEnabledAccountCount > 0
         ? `${flowEnabledAccountCount} profile đã bật Flow nhưng chưa xác minh đăng nhập. Mở profile, đăng nhập Google Flow rồi đóng profile để Gateway kiểm tra session.`
+        : mediaType === "video" && !museAccountCount && Number.isFinite(nextVideoReset)
+          ? `Muse đã hết lượt video. Dự kiến có tài khoản dùng lại từ ${new Date(nextVideoReset * 1000).toLocaleString("vi-VN")}.`
         : selectedProviderAccountCount === 0
-          ? `Tài khoản ${selectedProviderLabel} đang lỗi hoặc chưa bật điều phối. Hãy kiểm tra profile trong Tài khoản Seedance.`
+          ? `Tài khoản ${selectedProviderLabel} đang lỗi hoặc chưa bật điều phối. Hãy kiểm tra profile trong Tài khoản Muse và Flow.`
         : "";
   const accountReadinessBlocked = providerAccountsLoading
     || !providerAccountsLoaded
@@ -1582,22 +1610,22 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
         const anchor = document.createElement("a");
         anchor.href = href;
         anchor.download = source === "flow" ? getFlowImageFilename(job) : getMuseResultFilename(job, index + 1);
-        anchor.target = "_blank";
+        if (source === "flow") anchor.target = "_blank";
         anchor.rel = "noreferrer";
         document.body.appendChild(anchor);
         anchor.click();
         anchor.remove();
         started += 1;
-        setNotice(`Đang gửi yêu cầu tải ${started}/${targets.length} ảnh...`);
+        setNotice(`Đang gửi yêu cầu tải ${started}/${targets.length} tệp...`);
         if (index < targets.length - 1) {
           await new Promise((resolve) => window.setTimeout(resolve, 300));
         }
       }
       setNotice(started
-        ? `Đã gửi yêu cầu tải ${started} ảnh Muse/Flow. Nếu trình duyệt hỏi, hãy cho phép tải nhiều tệp.`
-        : "Không tìm thấy tệp ảnh hợp lệ để tải.");
+        ? `Đã gửi yêu cầu tải ${started} tệp. Nếu trình duyệt hỏi, hãy cho phép tải nhiều tệp.`
+        : "Không tìm thấy tệp hợp lệ để tải.");
     } catch (downloadError) {
-      setError(downloadError?.message || "Không thể tải các ảnh đã chọn.");
+      setError(downloadError?.message || "Không thể tải các tệp đã chọn.");
     } finally {
       setDownloadingJobs(false);
     }
@@ -1718,9 +1746,9 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
       setError(`Có thể dùng tối đa 30 ảnh tham chiếu; hiện còn chỗ cho ${remaining} ảnh.`);
       return;
     }
-    const oversized = files.find((file) => Number(file.size || 0) > 25 * 1024 * 1024);
+    const oversized = files.find((file) => Number(file.size || 0) > CLIENT_MAX_RAW_INPUT_BYTES);
     if (oversized) {
-      setError(`Ảnh “${oversized.name || "không tên"}” vượt giới hạn 25 MB.`);
+      setError(`Ảnh “${oversized.name || "không tên"}” quá lớn (tối đa 100 MB trước khi nén).`);
       return;
     }
 
@@ -1729,8 +1757,21 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
     setNotice("");
     setError("");
     try {
+      const compressionProfile = mediaType === "image" && imageProvider === "flow" ? "flow" : "muse";
+      const prepared = files.length
+        ? await compressReferenceImageFiles(files, compressionProfile, {
+          existingCount: uniqueReferenceImageList.length,
+        })
+        : { files: [], compressedCount: 0, originalBytes: 0, compressedBytes: 0 };
+      const uploadFiles = prepared.files;
+      const oversizedAfterCompress = uploadFiles.find((file) => Number(file.size || 0) > 25 * 1024 * 1024);
+      if (oversizedAfterCompress) {
+        setError(`Ảnh “${oversizedAfterCompress.name || "không tên"}” vượt giới hạn 25 MB sau khi nén.`);
+        return;
+      }
+
       const formData = new FormData();
-      files.forEach((file) => formData.append("files", file, file.name || "muse-reference.png"));
+      uploadFiles.forEach((file) => formData.append("files", file, file.name || "muse-reference.png"));
       urls.forEach((url) => formData.append("source_urls", url));
       const headers = maiVideoHeaders();
       const uploadResponse = await fetch("/api/media/upload", {
@@ -1760,7 +1801,7 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
       const libraryItems = Array.isArray(libraryPayload.items) ? libraryPayload.items : [];
       const resolved = Array.from({ length: inputCount }, (_, index) => {
         const uploaded = uploadedItems[index] || {};
-        const sourceName = files[index]?.name || uploaded.original_file_name || "";
+        const sourceName = uploadFiles[index]?.name || uploaded.original_file_name || "";
         const uploadedKeys = new Set(mediaItemKeys(uploaded));
         const libraryItem = libraryItems.find((candidate) => (
           mediaItemKeys(candidate).some((key) => uploadedKeys.has(key))
@@ -1786,8 +1827,11 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
         const currentUrls = new Set(current.map((item) => item.url));
         return uniqueReferenceImages([...current, ...newItems.filter((item) => !currentUrls.has(item.url))]);
       });
+      const compressionNote = prepared.compressedCount > 0 && prepared.compressedBytes < prepared.originalBytes
+        ? ` (đã tự nén ảnh phù hợp ${compressionProfile === "flow" ? "Flow" : "Muse"})`
+        : "";
       setNotice(newItems.length
-        ? "Đã thêm " + newItems.length + " ảnh tham chiếu" + (uniqueResolved.length > newItems.length ? "; bỏ qua " + (uniqueResolved.length - newItems.length) + " ảnh trùng" : "") + "."
+        ? "Đã thêm " + newItems.length + " ảnh tham chiếu" + (uniqueResolved.length > newItems.length ? "; bỏ qua " + (uniqueResolved.length - newItems.length) + " ảnh trùng" : "") + compressionNote + "."
         : "Ảnh này đã có trong danh sách tham chiếu nên được bỏ qua.");
     } catch (uploadError) {
       setError(uploadError?.name === "TimeoutError"
@@ -1797,7 +1841,7 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
       referenceUploadLockRef.current = false;
       setReferenceUploading(false);
     }
-  }, [uniqueReferenceImageList]);
+  }, [imageProvider, mediaType, uniqueReferenceImageList]);
 
   const pasteReferenceImage = useCallback((event) => {
     const files = transferImageFiles(event.clipboardData);
@@ -2132,7 +2176,7 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
           {accountReadinessMessage ? (
             <div className="muse-account-readiness-error" role="alert">
               <CircleAlert size={14} />
-              <span>{accountReadinessMessage} <a href="/tai-khoan-seedance">Mở Tài khoản Seedance</a></span>
+              <span>{accountReadinessMessage} <a href="/tai-khoan-seedance">Mở Tài khoản Muse và Flow</a></span>
             </div>
           ) : null}
 
@@ -2150,12 +2194,23 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
 
           {mediaType === "video" ? (
             <div className="option-group muse-option-group">
-              <label className="option-label" id="muse-duration-label">Thời lượng</label>
-              <div className="segmented-control" role="group" aria-labelledby="muse-duration-label">
-                {DURATIONS.map((value) => (
-                  <button type="button" key={value} className={duration === value ? "segment-selected" : ""} aria-pressed={duration === value} onClick={() => setDuration(value)}>{value}s</button>
-                ))}
+              <label className="option-label" htmlFor="muse-video-duration" id="muse-duration-label">Thời lượng</label>
+              <div className="flow-duration-picker">
+                <input
+                  id="muse-video-duration"
+                  type="range"
+                  min={5}
+                  max={30}
+                  step={1}
+                  value={duration}
+                  onChange={(event) => setDuration(Number(event.target.value))}
+                  aria-label="Thời lượng video Muse"
+                  aria-valuetext={`${duration} giây`}
+                  data-duration={duration}
+                />
+                <output htmlFor="muse-video-duration">{duration}s</output>
               </div>
+              <div className="flow-duration-scale" aria-hidden="true"><span>5s</span><span>15s</span><span>30s</span></div>
             </div>
           ) : null}
 
@@ -2226,7 +2281,7 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
           </div>
           <div className="muse-history-summary">
             {!historyLoaded ? <span className="muse-count-pill">{historyLoadError ? "Chưa tải được" : "Đang tải..."}</span> : mediaType === "image" ? <span className="muse-count-pill">{imageHistoryTotal} {imageHistoryLegacy ? "ảnh gần nhất" : "ảnh"}</span> : <span className="muse-count-pill">{mediaJobs.length} / 200 gần nhất</span>}
-            {historyLoaded && (historyOnly ? <span className="muse-count-pill">{activeMediaCount} đang chạy</span> : mediaType === "image" ? <span className="muse-count-pill">{visibleActiveCount} đang chạy trên trang</span> : null)}
+            {historyLoaded && (historyOnly ? <span className="muse-count-pill">{activeMediaCount} đang chạy</span> : mediaType === "image" ? <span className="muse-count-pill">{imageHistoryActiveTotal ?? visibleActiveCount} đang chạy</span> : null)}
           </div>
         </div>
         <div className="muse-history-toolbar">
@@ -2258,6 +2313,7 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
                     <span>Nguồn</span>
                     <select value={historyProviderFilter} onChange={(event) => {
                       setHistoryProviderFilter(event.target.value);
+                      setImageHistoryPage(0);
                       setSelection({ mediaType, ids: [] });
                     }} aria-label="Lọc ảnh theo nguồn">
                       <option value="all">Tất cả nguồn</option>
@@ -2269,6 +2325,7 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
                     <span>Trạng thái</span>
                     <select value={historyStatusFilter} onChange={(event) => {
                       setHistoryStatusFilter(event.target.value);
+                      setImageHistoryPage(0);
                       setSelection({ mediaType, ids: [] });
                     }} aria-label="Lọc ảnh theo trạng thái">
                       <option value="all">Tất cả trạng thái</option>
@@ -2285,13 +2342,14 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
                       value={historySearch}
                       onChange={(event) => {
                         setHistorySearch(event.target.value);
+                        setImageHistoryPage(0);
                         setSelection({ mediaType, ids: [] });
                       }}
-                      placeholder="Tìm prompt, profile hoặc model trong trang"
-                      aria-label="Tìm prompt, profile hoặc model trong trang hiện tại"
+                      placeholder="Tìm prompt, profile hoặc model trên toàn lịch sử"
+                      aria-label="Tìm prompt, profile hoặc model trên toàn lịch sử"
                     />
                   </label>
-                  <span className="muse-filter-result-count">{visibleHistoryItems.length} / {historyItems.length} trên trang</span>
+                  <span className="muse-filter-result-count">{visibleHistoryItems.length} / {imageHistoryTotal} ảnh</span>
                   {imageHistoryFiltersActive ? (
                     <button className="button button-secondary muse-history-clear-filters" type="button" onClick={() => {
                       setOwnerFilter("all");
@@ -2521,7 +2579,15 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
                       ) : null}
                     </div>
                   ) : null}
-                  {job.error ? <small className="muse-job-error">{job.error}</small> : null}
+                  {isMuseVideoRefusal(job) ? (
+                    <small className="muse-job-error" role="alert">
+                      {job.error || "Muse từ chối tạo video."}
+                      {!historyOnly ? " Chọn “Tạo tương tự” để sửa nội dung." : ""}
+                    </small>
+                  ) : job.error ? <small className="muse-job-error">{job.error}</small> : null}
+                  {job.reused_from_task_id ? (
+                    <small title={job.reused_from_task_id}>Dùng lại video từ tác vụ {job.reused_from_task_id.slice(5, 13)}</small>
+                  ) : null}
                   {getMuseResultPath(job) ? (
                     <>
                       <div className={`muse-job-preview${job.media_type === "video" ? " muse-job-preview-video" : " muse-job-preview-image"}`}>

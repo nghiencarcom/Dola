@@ -5,6 +5,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from aiohttp import web
+
 import proxy_manager
 
 
@@ -54,6 +56,54 @@ class ProxyFBTests(unittest.TestCase):
                 {"statusCode": 404, "message": "Key không chính xác"},
                 action="getProxy",
             )
+
+    def test_checker_posts_one_proxy_with_current_field_name(self):
+        async def run_check():
+            seen = []
+
+            async def handle(request):
+                form = await request.post()
+                seen.append(dict(form))
+                return web.json_response({"status": "OK", "type": "HTTP"})
+
+            app = web.Application()
+            app.router.add_post("/check.php", handle)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            port = site._server.sockets[0].getsockname()[1]
+            manager = object.__new__(proxy_manager.ProxyManager)
+            rows = [
+                {"id": "one", "source": "manual", "protocol": "HTTP", "host": "198.51.100.1", "port": 8080},
+                {"id": "two", "source": "manual", "protocol": "HTTP", "host": "198.51.100.2", "port": 8080},
+            ]
+            try:
+                with patch.object(proxy_manager, "PROXY_CHECK_URL", f"http://127.0.0.1:{port}/check.php"), \
+                     patch.object(manager, "_password_from_row", return_value=""):
+                    results = await manager._test_batch(rows, 3)
+            finally:
+                await runner.cleanup()
+            return seen, results
+
+        seen, results = asyncio.run(run_check())
+        self.assertEqual([item["proxy"] for item in seen], ["198.51.100.1:8080", "198.51.100.2:8080"])
+        self.assertTrue(all(item["type"] == "HTTP" for item in seen))
+        self.assertTrue(all(item["ok"] for item in results))
+
+    def test_import_reuses_current_proxy_during_change_cooldown(self):
+        endpoint = {
+            "host": "198.51.100.20",
+            "port": 18080,
+            "location_id": "1",
+            "next_change_at": proxy_manager.time.time() + 60,
+            "timeout_at": proxy_manager.time.time() + 600,
+        }
+        manager = object.__new__(proxy_manager.ProxyManager)
+        with patch.object(manager, "_proxyfb_api_request", return_value=endpoint) as request:
+            result = manager._fetch_proxyfb_endpoint("test-key", "1")
+        self.assertEqual(result, endpoint)
+        request.assert_called_once_with("test-key", "getProxy")
 
     def test_key_is_encrypted_and_lease_is_reused(self):
         calls = []
@@ -348,7 +398,8 @@ class ProxyFBTests(unittest.TestCase):
                 original_test_batch = manager._test_batch
                 manager._test_batch = report_failed_health_check
                 try:
-                    health = asyncio.run(manager.test_many([proxy["id"]]))
+                    with patch.object(manager, "_sync_proxyfb_for_test", side_effect=lambda row: row):
+                        health = asyncio.run(manager.test_many([proxy["id"]]))
                 finally:
                     manager._test_batch = original_test_batch
                 self.assertEqual(health["summary"]["failed"], 1)

@@ -39,7 +39,7 @@ COOKIES_FILE = os.getenv("DOLA_COOKIES_FILE", "cookies.txt")
 # usage/fairness decides which profiles take those slots; proxy assignment does
 # not reduce this limit. Keep an absolute cap of 30; deployments may choose a
 # lower limit through DOLA_MAX_CONCURRENCY.
-MAX_CONCURRENCY = max(1, min(30, int(os.getenv("DOLA_MAX_CONCURRENCY", "30"))))
+MAX_CONCURRENCY = max(1, min(64, int(os.getenv("DOLA_MAX_CONCURRENCY", "30"))))
 
 # Reference images for one task can be fetched concurrently. This only
 # affects the preparation phase; browser/profile concurrency remains bounded
@@ -158,7 +158,18 @@ MAX_PENDING_TASKS = int(os.getenv("DOLA_MAX_PENDING_TASKS", "100"))
 # Muse launches a separate persistent Chromium profile per active worker. Keep
 # the default low so bulk batches do not overwhelm the desktop with profile
 # windows; deployments can raise it deliberately when the host has capacity.
-MUSE_MAX_CONCURRENCY = min(20, max(1, int(os.getenv("DOLA_MUSE_MAX_CONCURRENCY", "2"))))
+MUSE_MAX_CONCURRENCY = min(64, max(1, int(os.getenv("DOLA_MUSE_MAX_CONCURRENCY", "2"))))
+FAST_EXECUTOR_WORKERS = max(4, min(64, int(os.getenv("DOLA_FAST_EXECUTOR_WORKERS", "16"))))
+SLOW_IO_EXECUTOR_WORKERS = max(8, min(128, int(os.getenv("DOLA_SLOW_IO_EXECUTOR_WORKERS", "32"))))
+MUSE_VIDEO_HEADLESS = os.getenv("DOLA_MUSE_VIDEO_HEADLESS", "0").strip().lower() in {
+    "1", "true", "yes", "on"
+}
+BROWSER_LAUNCH_CONCURRENCY = max(
+    1, min(16, int(os.getenv("DOLA_BROWSER_LAUNCH_CONCURRENCY", "4")))
+)
+BROWSER_LAUNCH_STAGGER_SEC = max(
+    0.0, min(5.0, float(os.getenv("DOLA_BROWSER_LAUNCH_STAGGER_SEC", "0.35")))
+)
 
 # Application cap for Dola web video prompts. Dola does not publish a stable
 # numeric limit; Python slicing by Unicode code point matches the Studio's

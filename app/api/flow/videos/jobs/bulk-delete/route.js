@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { gatewayAdminHeaders, gatewayEndpoint } from "@/lib/config";
+import { gatewayAdminHeaders, gatewayEndpoint, maivideoSessionToken } from "@/lib/config";
 import { resolveTaskAccess, taskAccessErrorResponse, taskOwnerHeaders } from "@/lib/task-access";
 
 export const runtime = "nodejs";
@@ -34,6 +34,7 @@ export async function POST(request) {
         ...taskOwnerHeaders(access.isAdmin ? "" : access.ownerId, request),
         ...gatewayAdminHeaders(request),
         "Content-Type": "application/json",
+        "X-MaiVideo-Auth-Token": maivideoSessionToken(request) || "",
       },
       body: JSON.stringify({ ids }),
       signal: AbortSignal.timeout(30000),

@@ -2,11 +2,17 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { shouldRestartGateway } = require("./gateway-restart-policy.cjs");
 
-test("production restarts Gateway even when durable tasks are active", () => {
+test("production keeps active Gateway when durable tasks are active unless forced", () => {
   assert.equal(shouldRestartGateway({
     production: true,
     pendingTasks: 15,
     autoRestartStaleGateway: false,
+  }), false);
+  assert.equal(shouldRestartGateway({
+    production: true,
+    pendingTasks: 15,
+    autoRestartStaleGateway: false,
+    restartWithPendingTasks: true,
   }), true);
 });
 

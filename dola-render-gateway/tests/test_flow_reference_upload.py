@@ -4,6 +4,7 @@ import re
 import shutil
 import tempfile
 import unittest
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -46,25 +47,46 @@ class FlowReferenceCompressionTests(unittest.TestCase):
                     self.assertTrue(out_path.is_file())
                     self.assertLessEqual(out_path.stat().st_size, media.FLOW_REFERENCE_UPLOAD_MAX_BYTES)
                     with Image.open(out_path) as out_img:
-                        self.assertLessEqual(max(out_img.size), media.FLOW_REFERENCE_UPLOAD_MAX_EDGE)
+                        self.assertGreater(max(out_img.size), 1280)
                 # Source file must remain untouched.
                 self.assertEqual(first.read_bytes(), first_bytes)
             finally:
                 if upload_root:
                     shutil.rmtree(upload_root, ignore_errors=True)
 
+    def test_flow_png_resizes_only_above_encoded_jpeg_limit(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            source = Path(tmpdir) / "boundary.png"
+            _create_noisy_png(source, (1800, 1200))
+            with Image.open(source) as image:
+                full, _ = media._encode_reference_candidate(image, edge=1800, jpeg_quality=98)
+            self.assertGreater(len(full), 2_000_000)
+            for limit in (len(full), 2_000_000):
+                root, paths = media.optimize_flow_reference_images([str(source)], max_bytes=limit)
+                try:
+                    output = Path(paths[0])
+                    self.assertLessEqual(output.stat().st_size, limit)
+                    with Image.open(output) as result, Image.open(BytesIO(full)) as original:
+                        self.assertEqual(result.quantization, original.quantization)
+                        if limit == len(full):
+                            self.assertEqual(result.size, original.size)
+                        else:
+                            self.assertLess(result.width, original.width)
+                finally:
+                    shutil.rmtree(root, ignore_errors=True)
+
     def test_rgba_flattened_and_small_webp_not_bloated(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             rgba_png = tmp / "overlay.png"
-            rgba_img = Image.new("RGBA", (600, 600), (20, 120, 200, 128))
+            rgba_img = Image.new("RGBA", (3200, 1600), (20, 120, 200, 128))
             rgba_img.save(rgba_png, format="PNG")
 
             small_webp = tmp / "Location - Phòng Khách Căn Hộ Ban Ngày.webp"
             webp_img = Image.new("RGB", (576, 1024), (45, 90, 140))
             webp_img.save(small_webp, format="WEBP", quality=75)
             small_size = small_webp.stat().st_size
-            self.assertLess(small_size, media.FLOW_REFERENCE_RECOMPRESS_MIN_BYTES)
+            self.assertLess(small_size, media.FLOW_REFERENCE_UPLOAD_MAX_BYTES)
 
             upload_root, upload_paths = media.optimize_flow_reference_images(
                 [str(small_webp), str(rgba_png)],
@@ -79,6 +101,72 @@ class FlowReferenceCompressionTests(unittest.TestCase):
                 self.assertEqual(second_out.name, "overlay.jpg")
                 with Image.open(second_out) as converted:
                     self.assertEqual(converted.mode, "RGB")
+                    self.assertEqual(converted.format, "JPEG")
+                    self.assertEqual(converted.size, (3200, 1600))
+                    reference = BytesIO()
+                    Image.new("RGB", (8, 8)).save(reference, format="JPEG", quality=98)
+                    with Image.open(reference) as expected:
+                        self.assertEqual(converted.quantization, expected.quantization)
+            finally:
+                if upload_root:
+                    shutil.rmtree(upload_root, ignore_errors=True)
+
+    def test_flow_preserves_jpeg_between_old_and_new_size_targets(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            source = Path(tmpdir) / "detail.jpg"
+            image = Image.frombytes("RGB", (1024, 1024), random.Random(42).randbytes(1024 * 1024 * 3))
+            image.save(source, quality=95)
+            original = source.read_bytes()
+            self.assertGreater(len(original), 200_000)
+            self.assertLess(len(original), 2_000_000)
+            root, files = media.optimize_flow_reference_images([str(source)])
+            try:
+                self.assertTrue(Path(files[0]).read_bytes() == original)
+            finally:
+                shutil.rmtree(root, ignore_errors=True)
+
+    def test_flow_matches_single_image_output_above_former_batch_limit(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wide = Path(tmpdir) / "wide.png"
+            noisy = Path(tmpdir) / "detail.png"
+            Image.new("RGB", (1280, 800), "blue").save(wide)
+            _create_noisy_png(noisy, (540, 540))
+
+            def compress(paths):
+                root, files = media.optimize_flow_reference_images(list(map(str, paths)))
+                try:
+                    return [Path(path).read_bytes() for path in files]
+                finally:
+                    shutil.rmtree(root, ignore_errors=True)
+
+            expected = compress([wide]) + compress([noisy]) * 9
+            self.assertGreater(sum(map(len, expected)), 1_200_000)
+            self.assertTrue(all(len(data) <= media.FLOW_REFERENCE_UPLOAD_MAX_BYTES for data in expected))
+            actual = compress([wide] + [noisy] * 9)
+            self.assertEqual(len(actual), 10)
+            for single, grouped in zip(expected, actual):
+                self.assertTrue(single == grouped, "Batch size changed the encoded image")
+
+    def test_small_jpeg_retains_original_exif_orientation(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            rotated = tmp / "portrait-exif.jpg"
+            img = Image.new("RGB", (2700, 1800), (80, 140, 200))
+            exif = img.getexif()
+            exif[0x0112] = 6
+            img.save(rotated, format="JPEG", quality=85, exif=exif.tobytes())
+
+            upload_root, upload_paths = media.optimize_flow_reference_images(
+                [str(rotated)],
+                task_id="exif1234",
+            )
+            try:
+                self.assertIsNotNone(upload_root)
+                self.assertEqual(len(upload_paths), 1)
+                with Image.open(upload_paths[0]) as out_img:
+                    self.assertEqual(out_img.size, (2700, 1800))
+                    self.assertEqual(out_img.getexif().get(0x0112), 6)
+                self.assertEqual(Path(upload_paths[0]).read_bytes(), rotated.read_bytes())
             finally:
                 if upload_root:
                     shutil.rmtree(upload_root, ignore_errors=True)

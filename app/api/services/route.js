@@ -6,10 +6,13 @@ export const dynamic = "force-dynamic";
 function safeGatewayMeta(payload) {
   if (!payload || typeof payload !== "object") return {};
   const accounts = Array.isArray(payload.accounts) ? payload.accounts : [];
+  const accountCount = Number.isFinite(payload.account_count)
+    ? payload.account_count
+    : (accounts.length || null);
   return {
     pendingTasks: Number.isFinite(payload.pending_tasks) ? payload.pending_tasks : null,
     maxPendingTasks: Number.isFinite(payload.max_pending_tasks) ? payload.max_pending_tasks : null,
-    accounts: accounts.length || null
+    accounts: accountCount
   };
 }
 
@@ -19,7 +22,7 @@ async function checkService(service) {
   try {
     const response = await fetch(endpoint, {
       cache: "no-store",
-      signal: AbortSignal.timeout(1800),
+      signal: AbortSignal.timeout(3500),
       headers: { Accept: "application/json" }
     });
     const body = await response.text();

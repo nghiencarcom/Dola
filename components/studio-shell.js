@@ -65,6 +65,10 @@ import {
   hasNonCanonicalGeneratedVideoEnvelope,
   stripGeneratedVideoEnvelope
 } from "@/lib/seedance-prompt";
+import {
+  CLIENT_MAX_RAW_INPUT_BYTES,
+  compressReferenceImageFiles,
+} from "@/lib/client-reference-image-compression";
 
 const NAV_ITEMS = [
   { id: "overview", slug: "tong-quan", label: "Tổng quan", icon: LayoutDashboard },
@@ -73,7 +77,7 @@ const NAV_ITEMS = [
   { id: "muse-video", slug: "muse-ai/tao-video", label: "Muse · Tạo video", icon: Video },
   { id: "queue", slug: "hang-doi-render", label: "Hàng đợi render", icon: ListChecks },
   { id: "services", slug: "ket-noi-dich-vu", label: "Kết nối dịch vụ", icon: Network },
-  { id: "accounts", slug: "tai-khoan-seedance", label: "Tài khoản Seedance", icon: UsersRound },
+  { id: "accounts", slug: "tai-khoan-seedance", label: "Tài khoản Muse và Flow", icon: UsersRound },
   { id: "proxies", slug: "quan-ly-proxy", label: "Quản lý proxy", icon: Network },
   { id: "settings", slug: "cai-dat", label: "Cài đặt", icon: Settings2 }
 ];
@@ -96,7 +100,7 @@ const SERVICE_FALLBACKS = [
   {
     id: "gateway",
     label: "Dola Gateway",
-    description: "Điều phối Seedance và hàng đợi render",
+    description: "Điều phối Muse, Flow và hàng đợi render",
     publicUrl: "https://seedance.maivideo.top",
     status: "unknown",
     accent: "blue"
@@ -138,12 +142,12 @@ const STATUS_META = {
   unknown: { label: "Chưa kiểm tra", tone: "unknown", icon: CircleDot }
 };
 
-const SUPPORTED_DURATIONS = [5, 10, 15];
+const SUPPORTED_DURATIONS = [5, 10];
 const FLOW_VIDEO_DURATIONS = Array.from({ length: 11 }, (_, index) => index + 5);
 const SUPPORTED_RATIOS = ["9:16", "16:9", "1:1", "4:3", "3:4"];
 const FLOW_VIDEO_RATIOS = ["9:16", "16:9"];
-// New submissions must use the requested Seedance 2.5 model.
-const ENABLED_MODEL = "seedance-2.5";
+// Legacy model label for archived results.
+const ENABLED_MODEL = "seedance-2.0";
 const FLOW_VIDEO_MODEL = "flow-omni-1.2-flash";
 const FLOW_VIDEO_MODEL_LABELS = {
   "flow-omni-1.1-flash": "Omni 1.1 Flash",
@@ -152,6 +156,7 @@ const FLOW_VIDEO_MODEL_LABELS = {
 // Keep the prompt cap consistent across the browser, API, and Gateway.
 const MAX_PROMPT_CHARS = 12000;
 const QUEUE_PAGE_SIZE = 100;
+const ACCOUNTS_PAGE_SIZE = 50;
 const QUEUE_METADATA_CHECK_LIMIT = 25;
 const QUEUE_FETCH_PAGE_SIZE = 500;
 // The API checks the MaiVideo session (up to 5s) before asking Gateway for
@@ -221,6 +226,115 @@ function queueMonthRange(monthOffset = 0) {
   return { start: queueJobDateKey(start), end: queueJobDateKey(end) };
 }
 
+function buildScopedQueueJobs({
+  visibleJobs,
+  museJobs,
+  flowJobs,
+  ownerEmailById,
+  queueCurrentOwnerId,
+  queueOwnerFilter,
+  queueScope,
+}) {
+  const timestamp = (value) => {
+    if (typeof value === "number") return new Date(value < 1e12 ? value * 1000 : value).toISOString();
+    return value || "";
+  };
+  const isAdminScope = queueScope === "admin";
+  const selectedOwnerId = isAdminScope && queueOwnerFilter !== "all"
+    ? String(queueOwnerFilter === "me" ? queueCurrentOwnerId : queueOwnerFilter).trim().toLowerCase()
+    : "";
+  const resolveOwnerMeta = (job) => {
+    const ownerId = String(job?.ownerId || job?.owner_id || "").trim().toLowerCase();
+    const explicitEmail = String(job?.ownerEmail || job?.owner_email || "").trim().toLowerCase();
+    const ownerEmail = explicitEmail || (ownerId ? ownerEmailById.get(ownerId) || "" : "");
+    return { ownerId, ownerEmail };
+  };
+  const matchesSelectedOwner = (ownerId) => !selectedOwnerId
+    || (selectedOwnerId === "unassigned" ? !ownerId : ownerId === selectedOwnerId);
+  const extras = [
+    ...(Array.isArray(museJobs) ? museJobs : [])
+      .map((job) => {
+        const { ownerId, ownerEmail } = resolveOwnerMeta(job);
+        return {
+          ...job,
+          ownerId,
+          ownerEmail,
+          source: "muse",
+          submittedAt: timestamp(job.created_at),
+          startedAt: timestamp(job.started_at),
+          finishedAt: timestamp(job.finished_at),
+          account: job.account_email || job.account,
+          model: "Muse.ai",
+          videoUrl: job.result_url,
+          chatUrl: job.conversation_url,
+          failureCode: job.failure_code || job.failureCode || null,
+          videoMetadata: job.video_metadata || job.videoMetadata || null,
+          selectedArtifactLabel: job.selected_artifact_label || null,
+        };
+      })
+      .filter((job) => matchesSelectedOwner(job.ownerId)),
+    ...(Array.isArray(flowJobs) ? flowJobs : [])
+      .map((job) => {
+        const { ownerId, ownerEmail } = resolveOwnerMeta(job);
+        return {
+          ...job,
+          ownerId,
+          ownerEmail,
+          source: "flow",
+          provider: "Google Flow",
+          submittedAt: timestamp(job.created_at),
+          startedAt: timestamp(job.started_at),
+          finishedAt: timestamp(job.finished_at),
+          account: job.account_email,
+          model: flowVideoModelLabel(job.model),
+          resolution: job.resolution || "720p",
+          videoUrl: job.result_url,
+          chatUrl: job.chat_url || job.project_url,
+          failureCode: job.failure_code || job.failureCode || null,
+          videoMetadata: job.video_metadata || job.videoMetadata || null,
+        };
+      })
+      .filter((job) => matchesSelectedOwner(job.ownerId)),
+  ];
+  return [
+    ...(Array.isArray(visibleJobs) ? visibleJobs : []).map((job) => {
+      const { ownerId, ownerEmail } = resolveOwnerMeta(job);
+      return { ...job, ownerId, ownerEmail, source: "dola" };
+    }),
+    ...extras,
+  ].sort((a, b) => (Date.parse(b.submittedAt || b.createdAt) || 0) - (Date.parse(a.submittedAt || a.createdAt) || 0));
+}
+
+function filterScopedQueueJobs(scopedList, {
+  queueSource,
+  queueDateStart,
+  queueDateEnd,
+  queueSearch,
+  queueFilter,
+}) {
+  const needle = String(queueSearch || "").trim().toLowerCase();
+  return (Array.isArray(scopedList) ? scopedList : []).filter((job) => {
+    if (queueSource !== "all" && job.source !== queueSource) return false;
+    const jobDate = queueJobDateKey(job.submittedAt || job.createdAt);
+    const matchesDate = (!queueDateStart && !queueDateEnd)
+      || (Boolean(jobDate)
+        && (!queueDateStart || jobDate >= queueDateStart)
+        && (!queueDateEnd || jobDate <= queueDateEnd));
+    const matchesSearch = !needle
+      || String(job.prompt || "").toLowerCase().includes(needle)
+      || String(job.id || "").toLowerCase().includes(needle)
+      || String(job.account || "").toLowerCase().includes(needle)
+      || String(job.ownerEmail || "").toLowerCase().includes(needle)
+      || String(job.failureCode || "").toLowerCase().includes(needle)
+      || String(job.error || "").toLowerCase().includes(needle)
+      || String(job.model || "").toLowerCase().includes(needle)
+      || String(job.provider || "").toLowerCase().includes(needle);
+    if (!matchesDate || !matchesSearch) return false;
+    if (queueFilter === "all") return true;
+    return queueFilter === "processing" ? isActiveJobStatus(job.status) : job.status === queueFilter;
+  });
+}
+
 function queueJobSelectionKey(job) {
   return String(job?.source || "dola") + ":" + String(job?.id || "");
 }
@@ -258,7 +372,7 @@ function canPollFlowJob(job) {
   if (job?.can_poll === true || job?.canPoll === true) return true;
   const submissionState = String(job?.submission_state || job?.submissionState || "").trim().toLowerCase();
   if (submissionState === "polling") return true;
-  return /1080p|sau 15 phút|Gateway đã khởi động lại|Target page, context or browser has been closed|Không thể đọc kết quả Google Flow/i.test(String(job?.error || ""));
+  return /1080p|sau 10 phút|sau 15 phút|Gateway đã khởi động lại|Target page, context or browser has been closed|Không thể đọc kết quả Google Flow/i.test(String(job?.error || ""));
 }
 
 function isSketchReferenceJob(job) {
@@ -436,82 +550,6 @@ function formatTiming(value) {
   if (!Number.isFinite(milliseconds)) return "—";
   if (milliseconds < 1000) return Math.round(milliseconds) + " ms";
   return (milliseconds / 1000).toFixed(milliseconds >= 10000 ? 0 : 1) + " s";
-}
-
-function parseBulkAccounts(text) {
-  const accounts = [];
-  const errors = [];
-  String(text || "").split(/\r?\n/).forEach((rawLine, index) => {
-    let line = rawLine.trim();
-    if (!line || line.startsWith("#")) return;
-
-    // Accept rows copied from a Markdown table. A pasted table commonly has
-    // one account inside `| ... |` and a separator row made only of dashes.
-    if (line.startsWith("|") || line.endsWith("|")) {
-      const cells = line.replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim());
-      if (cells.length && cells.every((cell) => /^:?-{3,}:?$/.test(cell))) return;
-      line = cells.length === 1 ? cells[0] : cells.join(",");
-    }
-    let parts;
-    if (line.includes(",") || line.includes("\t")) {
-      const separator = line.includes("\t") ? "\t" : ",";
-      const fields = [];
-      let field = "";
-      let quoted = false;
-      for (let cursor = 0; cursor < line.length; cursor += 1) {
-        const character = line[cursor];
-        if (character === '"' && line[cursor + 1] === '"' && quoted) {
-          field += '"';
-          cursor += 1;
-        } else if (character === '"') {
-          quoted = !quoted;
-        } else if (character === separator && !quoted) {
-          fields.push(field);
-          field = "";
-        } else {
-          field += character;
-        }
-      }
-      fields.push(field);
-      if (quoted) {
-        errors.push("Dòng " + (index + 1) + " có dấu ngoặc kép CSV chưa đóng");
-        return;
-      }
-      parts = fields;
-    } else {
-      const delimiter = line.match(/\s*-{3,4}\s*/);
-      if (!delimiter || delimiter.index == null) {
-        errors.push("Dòng " + (index + 1) + " dùng CSV (email,password,totp) hoặc email----password----totp");
-        return;
-      }
-      const emailPart = line.slice(0, delimiter.index);
-      const remainder = line.slice(delimiter.index + delimiter[0].length);
-      const totpDelimiter = remainder.match(/\s*-{3,4}\s*/);
-      parts = totpDelimiter && totpDelimiter.index != null
-        ? [emailPart, remainder.slice(0, totpDelimiter.index), remainder.slice(totpDelimiter.index + totpDelimiter[0].length)]
-        : [emailPart, remainder];
-    }
-    const [rawEmail, password, ...totpParts] = parts;
-    const email = String(rawEmail || "").trim().replace(/\\@/g, "@");
-    if (index === 0 && email.toLowerCase() === "email"
-      && String(password || "").trim().toLowerCase() === "password") {
-      return;
-    }
-    if (!email.trim() || !password) {
-      errors.push("Dòng " + (index + 1) + " thiếu email hoặc mật khẩu");
-      return;
-    }
-    if (!/^\S+@\S+\.\S+$/.test(email.trim())) {
-      errors.push("Dòng " + (index + 1) + " có email không hợp lệ");
-      return;
-    }
-    accounts.push({
-      email: email.trim(),
-      password,
-      totp: totpParts.join("----").trim()
-    });
-  });
-  return { accounts, errors };
 }
 
 function parseBulkProxies(text) {
@@ -709,7 +747,7 @@ function renderQueueChatAction(job, providerLabel, onOpen, openingKey = "") {
   const opening = Boolean(jobKey && openingKey === jobKey);
   const ariaLabel = `Mở URL chat ${providerLabel}`;
   const title = href
-    ? `Mở đúng profile đã tạo job và điều hướng tới URL chat ${providerLabel}`
+    ? `Mở đúng profile ${job?.account || "đã tạo job"}: ${href}`
     : `Job ${providerLabel} chưa có URL chat được lưu`;
   return (
     <button
@@ -1276,20 +1314,21 @@ export default function StudioShell() {
   const [maivideoLogoutSubmitting, setMaivideoLogoutSubmitting] = useState(false);
   const [mediaDeletingId, setMediaDeletingId] = useState("");
   const [model, setModel] = useState(ENABLED_MODEL);
-  const [videoProvider, setVideoProvider] = useState("dola");
+  const [videoProvider, setVideoProvider] = useState("muse");
   const [chatMode, setChatMode] = useState("Pro");
-  const [duration, setDuration] = useState(15);
+  const [duration, setDuration] = useState(5);
   const [flowVideoDuration, setFlowVideoDuration] = useState(8);
   const [flowVideoRatio, setFlowVideoRatio] = useState("16:9");
   const [flowVideoReferenceMode, setFlowVideoReferenceMode] = useState("ingredients");
   const [flowVideoJobs, setFlowVideoJobs] = useState([]);
+  const [flowVideoMeta, setFlowVideoMeta] = useState({ total: 0, hasMore: false, statusCounts: null });
   const [flowVideoLoading, setFlowVideoLoading] = useState(false);
   const [flowVideoLoaded, setFlowVideoLoaded] = useState(false);
   const [flowVideoError, setFlowVideoError] = useState("");
   const flowVideoRequestIdRef = useRef(0);
   const [flowActionJobId, setFlowActionJobId] = useState("");
   useEffect(() => {
-    if (!SUPPORTED_DURATIONS.includes(duration)) setDuration(15);
+    if (!SUPPORTED_DURATIONS.includes(duration)) setDuration(5);
   }, [duration]);
   const [ratio, setRatio] = useState("9:16");
   const [referenceImageMode, setReferenceImageMode] = useState("none");
@@ -1305,24 +1344,33 @@ export default function StudioShell() {
   const [accounts, setAccounts] = useState([]);
   const [accountJobs, setAccountJobs] = useState({});
   const [selectedAccountNames, setSelectedAccountNames] = useState([]);
-  const [accountActivityFilter, setAccountActivityFilter] = useState("all");
   const [accountMuseFilter, setAccountMuseFilter] = useState("all");
   const [accountFlowFilter, setAccountFlowFilter] = useState("all");
+  const [accountSearch, setAccountSearch] = useState("");
+  const [accountPage, setAccountPage] = useState(1);
   const [accountsBulkDeleting, setAccountsBulkDeleting] = useState(false);
   const [accountsBulkScheduling, setAccountsBulkScheduling] = useState(false);
   const [accountsBulkMuseLogin, setAccountsBulkMuseLogin] = useState(false);
   const [accountsMuseUpdating, setAccountsMuseUpdating] = useState(false);
   const [accountsFlowUpdating, setAccountsFlowUpdating] = useState(false);
   const [accountsLoading, setAccountsLoading] = useState(false);
+  const [accountsRefreshing, setAccountsRefreshing] = useState(false);
+  const accountsInFlightRef = useRef(false);
+  const accountsRequestSeqRef = useRef(0);
+  const accountsCountRef = useRef(0);
+  const proxiesInFlightRef = useRef(false);
+  const proxiesCountRef = useRef(0);
+  const servicesInFlightRef = useRef(false);
+  const activeViewRef = useRef(activeView);
   const [accountAdminKey, setAccountAdminKey] = useState("");
   const [openProfiles, setOpenProfiles] = useState({});
   const [accountProfileActionName, setAccountProfileActionName] = useState("");
   const [accountSessionReloginName, setAccountSessionReloginName] = useState("");
   const [accountsBulkSessionRelogin, setAccountsBulkSessionRelogin] = useState(false);
-  const [bulkAccountText, setBulkAccountText] = useState("");
   const [accountSubmitting, setAccountSubmitting] = useState(false);
   const [manualProfileIdentifier, setManualProfileIdentifier] = useState("");
-  const [manualProfilePurpose, setManualProfilePurpose] = useState("dola");
+  const [manualProxyId, setManualProxyId] = useState("");
+  const [manualProfilePurpose, setManualProfilePurpose] = useState("muse");
   const [manualProfileSubmitting, setManualProfileSubmitting] = useState(false);
   const [accountVerifyingName, setAccountVerifyingName] = useState("");
   const [accountNotice, setAccountNotice] = useState("");
@@ -1343,7 +1391,7 @@ export default function StudioShell() {
   const [proxyBulkAssignId, setProxyBulkAssignId] = useState("");
   const [proxyAssigning, setProxyAssigning] = useState(false);
   const [proxyDistributing, setProxyDistributing] = useState(false);
-  const [proxyDistributeScope, setProxyDistributeScope] = useState("active");
+  const [proxyDistributeScope, setProxyDistributeScope] = useState("muse");
   const [proxyRenameId, setProxyRenameId] = useState("");
   const [proxyRenameValue, setProxyRenameValue] = useState("");
   const [proxyRenameSubmitting, setProxyRenameSubmitting] = useState(false);
@@ -1373,6 +1421,13 @@ export default function StudioShell() {
   const [queueFilter, setQueueFilter] = useState("all");
   const [queueSource, setQueueSource] = useState("all");
   const [museQueueJobs, setMuseQueueJobs] = useState([]);
+  const [museQueueMeta, setMuseQueueMeta] = useState({ total: 0, hasMore: false, statusCounts: null });
+  const [queueLoadingMore, setQueueLoadingMore] = useState(false);
+  const [queueSelectingAll, setQueueSelectingAll] = useState(false);
+  const museQueueLoadedCountRef = useRef(0);
+  const flowVideoLoadedCountRef = useRef(0);
+  const museQueueJobsRef = useRef([]);
+  const flowVideoJobsRef = useRef([]);
   const [museQueueLoaded, setMuseQueueLoaded] = useState(false);
   const [museQueueError, setMuseQueueError] = useState("");
   const [museDetailsJob, setMuseDetailsJob] = useState(null);
@@ -1384,10 +1439,11 @@ export default function StudioShell() {
   const [selectedQueueJobKeys, setSelectedQueueJobKeys] = useState([]);
   const [jobsBulkDeleting, setJobsBulkDeleting] = useState(false);
   const [jobsCancelling, setJobsCancelling] = useState(false);
-  const [retryingJobIds, setRetryingJobIds] = useState([]);
   const [loadingComposerJobIds, setLoadingComposerJobIds] = useState([]);
   const [jobInfo, setJobInfo] = useState(null);
   const [queueChatOpeningKey, setQueueChatOpeningKey] = useState("");
+  const [copiedQueueChatKey, setCopiedQueueChatKey] = useState("");
+  const [queueChatFeedback, setQueueChatFeedback] = useState(null);
   const [queueProviderCancellingKey, setQueueProviderCancellingKey] = useState("");
   const [copied, setCopied] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -1414,46 +1470,13 @@ export default function StudioShell() {
   }, []);
 
   const singlePrompt = useMemo(() => getSinglePrompt(promptText), [promptText]);
-  const bulkAccounts = useMemo(() => parseBulkAccounts(bulkAccountText), [bulkAccountText]);
   const bulkProxies = useMemo(() => parseBulkProxies(proxyText), [proxyText]);
   const proxyfbBulkKeys = useMemo(
     () => String(proxyfbBulkText || "").split(/\r?\n/).filter((line) => line.trim() && !line.trim().startsWith("#")),
     [proxyfbBulkText]
   );
-  const reloginEligibleAccounts = useMemo(() => accounts.filter((account) => {
-    const jobStatus = accountJobs[account.name]?.status;
-    return account.login_ok !== 1
-      && jobStatus !== "queued"
-      && jobStatus !== "running"
-      && !account.busy
-      && !openProfiles[account.name];
-  }), [accounts, accountJobs, openProfiles]);
-  const sessionReloginEligibleAccounts = useMemo(() => accounts.filter((account) => {
-    const jobStatus = accountJobs[account.name]?.status;
-    const riskControlled = account.cooldown_reason === "risk_control";
-    return (account.login_ok !== 1 || riskControlled)
-      && jobStatus !== "queued"
-      && jobStatus !== "running"
-      && !account.busy
-      && !openProfiles[account.name];
-  }), [accounts, accountJobs, openProfiles]);
-  const riskControlEligibleAccounts = useMemo(() => accounts.filter((account) => {
-    const jobStatus = accountJobs[account.name]?.status;
-    return account.cooling
-      && account.cooldown_reason === "risk_control"
-      && jobStatus !== "queued"
-      && jobStatus !== "running"
-      && !account.busy
-      && !openProfiles[account.name];
-  }), [accounts, accountJobs, openProfiles]);
-  const selectedReloginAccounts = useMemo(
-    () => reloginEligibleAccounts.filter((account) => selectedAccountNames.includes(account.name)),
-    [reloginEligibleAccounts, selectedAccountNames]
-  );
-  const selectedSessionReloginAccounts = useMemo(
-    () => sessionReloginEligibleAccounts.filter((account) => selectedAccountNames.includes(account.name)),
-    [selectedAccountNames, sessionReloginEligibleAccounts]
-  );
+  const selectedAccountSet = useMemo(() => new Set(selectedAccountNames), [selectedAccountNames]);
+  const enabledProxies = useMemo(() => proxies.filter((proxy) => proxy.enabled), [proxies]);
   const museLoginEligibleAccounts = useMemo(() => accounts.filter((account) => {
     const job = accountJobs[account.name];
     return Boolean(account.google_email || account.email)
@@ -1463,8 +1486,8 @@ export default function StudioShell() {
       && !openProfiles[account.name];
   }), [accounts, accountJobs, openProfiles]);
   const selectedMuseLoginAccounts = useMemo(
-    () => museLoginEligibleAccounts.filter((account) => selectedAccountNames.includes(account.name)),
-    [museLoginEligibleAccounts, selectedAccountNames]
+    () => museLoginEligibleAccounts.filter((account) => selectedAccountSet.has(account.name)),
+    [museLoginEligibleAccounts, selectedAccountSet]
   );
   const selectedMediaItems = useMemo(
     () => selectedMediaIds
@@ -1621,76 +1644,15 @@ export default function StudioShell() {
     }
     return map;
   }, [allQueueOwners, maivideoSession.user?.email, queueCurrentOwnerId]);
-  const scopedQueueJobs = useMemo(() => {
-    const timestamp = (value) => {
-      if (typeof value === "number") return new Date(value < 1e12 ? value * 1000 : value).toISOString();
-      return value || "";
-    };
-    const isAdminScope = queueScope === "admin";
-    const selectedOwnerId = isAdminScope && queueOwnerFilter !== "all"
-      ? String(queueOwnerFilter === "me" ? queueCurrentOwnerId : queueOwnerFilter).trim().toLowerCase()
-      : "";
-    const resolveOwnerMeta = (job) => {
-      const ownerId = String(job?.ownerId || job?.owner_id || "").trim().toLowerCase();
-      const explicitEmail = String(job?.ownerEmail || job?.owner_email || "").trim().toLowerCase();
-      const ownerEmail = explicitEmail || (ownerId ? ownerEmailById.get(ownerId) || "" : "");
-      return { ownerId, ownerEmail };
-    };
-    const matchesSelectedOwner = (ownerId) => !selectedOwnerId || !ownerId || ownerId === selectedOwnerId;
-    const extras = [
-      ...museQueueJobs
-        .map((job) => {
-          const { ownerId, ownerEmail } = resolveOwnerMeta(job);
-          return {
-            ...job,
-            ownerId,
-            ownerEmail,
-            source: "muse",
-            submittedAt: timestamp(job.created_at),
-            startedAt: timestamp(job.started_at),
-            finishedAt: timestamp(job.finished_at),
-            account: job.account_email || job.account,
-            model: "Muse.ai",
-            videoUrl: job.result_url,
-            chatUrl: job.conversation_url,
-            failureCode: job.failure_code || job.failureCode || null,
-            videoMetadata: job.video_metadata || job.videoMetadata || null,
-            selectedArtifactLabel: job.selected_artifact_label || null,
-          };
-        })
-        .filter((job) => matchesSelectedOwner(job.ownerId)),
-      ...flowVideoJobs
-        .map((job) => {
-          const { ownerId, ownerEmail } = resolveOwnerMeta(job);
-          return {
-            ...job,
-            ownerId,
-            ownerEmail,
-            source: "flow",
-            provider: "Google Flow",
-            submittedAt: timestamp(job.created_at),
-            startedAt: timestamp(job.started_at),
-            finishedAt: timestamp(job.finished_at),
-            account: job.account_email,
-            model: flowVideoModelLabel(job.model),
-            resolution: job.resolution || "720p",
-            videoUrl: job.result_url,
-            chatUrl: job.chat_url || job.project_url,
-            failureCode: job.failure_code || job.failureCode || null,
-            videoMetadata: job.video_metadata || job.videoMetadata || null,
-          };
-        })
-        .filter((job) => matchesSelectedOwner(job.ownerId))
-    ];
-    return [
-      ...visibleJobs.map((job) => {
-        const { ownerId, ownerEmail } = resolveOwnerMeta(job);
-        return { ...job, ownerId, ownerEmail, source: "dola" };
-      }),
-      ...extras
-    ]
-      .sort((a, b) => (Date.parse(b.submittedAt || b.createdAt) || 0) - (Date.parse(a.submittedAt || a.createdAt) || 0));
-  }, [visibleJobs, museQueueJobs, flowVideoJobs, ownerEmailById, queueCurrentOwnerId, queueOwnerFilter, queueScope]);
+  const scopedQueueJobs = useMemo(() => buildScopedQueueJobs({
+    visibleJobs,
+    museJobs: museQueueJobs,
+    flowJobs: flowVideoJobs,
+    ownerEmailById,
+    queueCurrentOwnerId,
+    queueOwnerFilter,
+    queueScope,
+  }), [visibleJobs, museQueueJobs, flowVideoJobs, ownerEmailById, queueCurrentOwnerId, queueOwnerFilter, queueScope]);
   const combinedQueueJobs = useMemo(
     () => scopedQueueJobs.filter((job) => queueSource === "all" || job.source === queueSource),
     [queueSource, scopedQueueJobs]
@@ -1698,43 +1660,89 @@ export default function StudioShell() {
   const hasQueueDateFilter = Boolean(queueDateStart || queueDateEnd);
   const previousQueueMonth = queueMonthRange(-1);
   const currentQueueMonth = queueMonthRange(0);
-  const queueStatsJobs = useMemo(() => {
-    const needle = queueSearch.trim().toLowerCase();
-    return combinedQueueJobs.filter((job) => {
-      const jobDate = queueJobDateKey(job.submittedAt || job.createdAt);
-      const matchesDate = (!queueDateStart || jobDate >= queueDateStart)
-        && (!queueDateEnd || jobDate <= queueDateEnd);
-      const matchesSearch = !needle
-        || String(job.prompt || "").toLowerCase().includes(needle)
-        || String(job.id || "").toLowerCase().includes(needle)
-        || String(job.account || "").toLowerCase().includes(needle)
-        || String(job.ownerEmail || "").toLowerCase().includes(needle);
-      return matchesDate && matchesSearch;
-    });
-  }, [combinedQueueJobs, queueDateEnd, queueDateStart, queueSearch]);
-  const queueStatsReady = queueDataReady
-    && (!(queueSource === "all" || queueSource === "muse") || (museQueueLoaded && !museQueueError))
-    && (!(queueSource === "all" || queueSource === "flow") || (flowVideoLoaded && !flowVideoError));
+  const queueStatsJobs = useMemo(
+    () => filterScopedQueueJobs(scopedQueueJobs, {
+      queueSource,
+      queueDateStart,
+      queueDateEnd,
+      queueSearch,
+      queueFilter: "all",
+    }),
+    [queueDateEnd, queueDateStart, queueSearch, queueSource, scopedQueueJobs]
+  );
+  const queueStatsSyncing = !queueDataReady
+    || ((queueSource === "all" || queueSource === "muse") && !museQueueLoaded)
+    || ((queueSource === "all" || queueSource === "flow") && !flowVideoLoaded);
+  const queueStatsReady = queueSource === "muse"
+    ? (museQueueLoaded && !museQueueError)
+    : queueSource === "flow"
+      ? (flowVideoLoaded && !flowVideoError)
+      : queueSource === "dola"
+        ? queueDataReady
+        : (queueDataReady || museQueueLoaded || flowVideoLoaded);
+  const hasMoreMuseFromServer = (queueSource === "all" || queueSource === "muse") && museQueueMeta.hasMore;
+  const hasMoreFlowFromServer = (queueSource === "all" || queueSource === "flow") && flowVideoMeta.hasMore;
+  const hasMoreFromServer = hasMoreMuseFromServer || hasMoreFlowFromServer;
+  const hasQueueClientFilter = Boolean(queueSearch.trim());
   const counts = useMemo(() => {
     if (!queueStatsReady) {
       return { total: "—", queued: "—", submitting: "—", processing: "—", completed: "—", failed: "—", cancelled: "—", active: "—" };
     }
-    const count = (status) => queueStatsJobs.filter((job) => job.status === status).length;
-    return {
-      total: queueStatsJobs.length,
-      queued: count("queued"),
-      submitting: count("submitting"),
-      processing: count("processing"),
-      completed: count("completed"),
-      failed: count("failed"),
-      cancelled: count("cancelled"),
-      active: queueStatsJobs.filter((job) => isActiveJobStatus(job.status)).length
-    };
-  }, [queueStatsJobs, queueStatsReady]);
+    const localCount = (list, status) => list.filter((job) => job.status === status).length;
+    const localCounts = (list) => ({
+      total: list.length,
+      queued: localCount(list, "queued"),
+      submitting: localCount(list, "submitting"),
+      processing: localCount(list, "processing"),
+      completed: localCount(list, "completed"),
+      failed: localCount(list, "failed"),
+      cancelled: localCount(list, "cancelled"),
+      active: list.filter((job) => isActiveJobStatus(job.status)).length,
+    });
+    if (hasQueueClientFilter) {
+      return localCounts(queueStatsJobs);
+    }
+    const sumCounts = (a, b) => ({
+      total: (Number(a.total) || 0) + (Number(b.total) || 0),
+      queued: (Number(a.queued) || 0) + (Number(b.queued) || 0),
+      submitting: (Number(a.submitting) || 0) + (Number(b.submitting) || 0),
+      processing: (Number(a.processing) || 0) + (Number(b.processing) || 0),
+      completed: (Number(a.completed) || 0) + (Number(b.completed) || 0),
+      failed: (Number(a.failed) || 0) + (Number(b.failed) || 0),
+      cancelled: (Number(a.cancelled) || 0) + (Number(b.cancelled) || 0),
+      active: (Number(a.active) || 0) + (Number(b.active) || 0),
+    });
+    const dolaList = (queueSource === "all" || queueSource === "dola")
+      ? queueStatsJobs.filter((job) => job.source === "dola")
+      : [];
+    let acc = localCounts(dolaList);
+    if (queueSource === "all" || queueSource === "muse") {
+      if (museQueueMeta.statusCounts && typeof museQueueMeta.statusCounts === "object") {
+        acc = sumCounts(acc, museQueueMeta.statusCounts);
+      } else {
+        acc = sumCounts(acc, localCounts(scopedQueueJobs.filter((job) => job.source === "muse")));
+      }
+    }
+    if (queueSource === "all" || queueSource === "flow") {
+      if (flowVideoMeta.statusCounts && typeof flowVideoMeta.statusCounts === "object") {
+        acc = sumCounts(acc, flowVideoMeta.statusCounts);
+      } else {
+        acc = sumCounts(acc, localCounts(scopedQueueJobs.filter((job) => job.source === "flow")));
+      }
+    }
+    return acc;
+  }, [flowVideoMeta.statusCounts, hasQueueClientFilter, museQueueMeta.statusCounts, queueSource, queueStatsJobs, queueStatsReady, scopedQueueJobs]);
   const filteredJobs = useMemo(
-    () => (queueStatsReady ? queueStatsJobs : []).filter((job) => queueFilter === "all"
-      || (queueFilter === "processing" ? isActiveJobStatus(job.status) : job.status === queueFilter)),
-    [queueFilter, queueStatsJobs, queueStatsReady]
+    () => (queueStatsReady
+      ? filterScopedQueueJobs(scopedQueueJobs, {
+        queueSource,
+        queueDateStart,
+        queueDateEnd,
+        queueSearch,
+        queueFilter,
+      })
+      : []),
+    [queueDateEnd, queueDateStart, queueFilter, queueSearch, queueSource, queueStatsReady, scopedQueueJobs]
   );
   const queuePageCount = Math.max(1, Math.ceil(filteredJobs.length / QUEUE_PAGE_SIZE));
   const activeQueuePage = Math.min(Math.max(queuePage, 1), queuePageCount);
@@ -1776,8 +1784,59 @@ export default function StudioShell() {
     () => filteredSelectableQueueJobs.filter((job) => job.status === "cancelled"),
     [filteredSelectableQueueJobs]
   );
-  const allFilteredSelectableQueueJobsSelected = filteredSelectableQueueJobs.length > 0
+  const dolaActiveSelectableCount = useMemo(
+    () => ((queueSource === "all" || queueSource === "dola")
+      ? scopedQueueJobs.filter((job) => job.source === "dola" && isActiveJobStatus(job.status)).length
+      : 0),
+    [queueSource, scopedQueueJobs]
+  );
+  const useDbBulkCounts = !hasQueueClientFilter && hasMoreFromServer && queueStatsReady;
+  const totalSelectableCount = useMemo(() => {
+    if (!useDbBulkCounts) return filteredSelectableQueueJobs.length;
+    if (queueFilter === "all") {
+      return Math.max(
+        filteredSelectableQueueJobs.length,
+        (Number(counts.completed) || 0)
+          + (Number(counts.failed) || 0)
+          + (Number(counts.cancelled) || 0)
+          + dolaActiveSelectableCount
+      );
+    }
+    if (queueFilter === "failed") return Math.max(filteredSelectableQueueJobs.length, Number(counts.failed) || 0);
+    if (queueFilter === "cancelled") return Math.max(filteredSelectableQueueJobs.length, Number(counts.cancelled) || 0);
+    if (queueFilter === "completed") return Math.max(filteredSelectableQueueJobs.length, Number(counts.completed) || 0);
+    return filteredSelectableQueueJobs.length;
+  }, [counts.cancelled, counts.completed, counts.failed, dolaActiveSelectableCount, filteredSelectableQueueJobs.length, queueFilter, useDbBulkCounts]);
+  const totalFailedCount = useMemo(
+    () => (useDbBulkCounts && (queueFilter === "all" || queueFilter === "failed")
+      ? Math.max(failedQueueJobs.length, Number(counts.failed) || 0)
+      : failedQueueJobs.length),
+    [counts.failed, failedQueueJobs.length, queueFilter, useDbBulkCounts]
+  );
+  const totalCancelledCount = useMemo(
+    () => (useDbBulkCounts && (queueFilter === "all" || queueFilter === "cancelled")
+      ? Math.max(cancelledQueueJobs.length, Number(counts.cancelled) || 0)
+      : cancelledQueueJobs.length),
+    [cancelledQueueJobs.length, counts.cancelled, queueFilter, useDbBulkCounts]
+  );
+  const totalCompletedCount = useMemo(
+    () => (useDbBulkCounts && (queueFilter === "all" || queueFilter === "completed")
+      ? Math.max(completedQueueJobs.length, Number(counts.completed) || 0)
+      : completedQueueJobs.length),
+    [completedQueueJobs.length, counts.completed, queueFilter, useDbBulkCounts]
+  );
+  const allFilteredSelectableQueueJobsSelected = !hasMoreFromServer
+    && filteredSelectableQueueJobs.length > 0
     && filteredSelectableQueueJobs.every((job) => selectedQueueKeys.has(queueJobSelectionKey(job)));
+  const allFailedQueueJobsSelected = !hasMoreFromServer
+    && failedQueueJobs.length > 0
+    && failedQueueJobs.every((job) => selectedQueueKeys.has(queueJobSelectionKey(job)));
+  const allCancelledQueueJobsSelected = !hasMoreFromServer
+    && cancelledQueueJobs.length > 0
+    && cancelledQueueJobs.every((job) => selectedQueueKeys.has(queueJobSelectionKey(job)));
+  const allCompletedQueueJobsSelected = !hasMoreFromServer
+    && completedQueueJobs.length > 0
+    && completedQueueJobs.every((job) => selectedQueueKeys.has(queueJobSelectionKey(job)));
   const allVisibleSelectableQueueJobsSelected = visibleSelectableQueueJobs.length > 0
     && visibleSelectableQueueJobs.every((job) => selectedQueueKeys.has(queueJobSelectionKey(job)));
   const selectedActiveJobCount = useMemo(
@@ -1791,7 +1850,7 @@ export default function StudioShell() {
   const pageTitle = NAV_ITEMS.find((item) => item.id === activeView)?.label || "Tổng quan";
   const sourceLabel = videoProvider === "flow"
     ? "Flow profiles · Omni 1.2 Flash"
-    : "Dola profiles · Seedance 2.5";
+    : "Muse.ai";
 
   useEffect(() => {
     setQueuePage((current) => Math.min(Math.max(current, 1), queuePageCount));
@@ -1802,6 +1861,10 @@ export default function StudioShell() {
     setSelectedJobIds([]);
     setSelectedQueueJobKeys([]);
   }, [queueDateEnd, queueDateStart, queueFilter, queueOwnerFilter, queueSearch, queueSource]);
+
+  useEffect(() => {
+    setAccountPage(1);
+  }, [accountFlowFilter, accountMuseFilter, accountSearch]);
 
   const getMaiVideoLoginUrl = useCallback(() => {
     if (typeof window === "undefined") return "https://maivideo.top/?auth=login";
@@ -1897,8 +1960,10 @@ export default function StudioShell() {
     }
   }, [maivideoSession.authenticated, maivideoUserEmail, maivideoUserId]);
 
-  const loadServices = useCallback(async () => {
-    setServiceLoading(true);
+  const loadServices = useCallback(async ({ silent = false } = {}) => {
+    if (silent && servicesInFlightRef.current) return;
+    servicesInFlightRef.current = true;
+    if (!silent) setServiceLoading(true);
     try {
       const response = await fetch("/api/services", { cache: "no-store" });
       const payload = await response.json();
@@ -1912,7 +1977,8 @@ export default function StudioShell() {
         status: service.status === "unknown" ? "offline" : service.status
       })));
     } finally {
-      setServiceLoading(false);
+      servicesInFlightRef.current = false;
+      if (!silent) setServiceLoading(false);
     }
   }, []);
 
@@ -1942,20 +2008,26 @@ export default function StudioShell() {
     return payload;
   }, [accountHeaders]);
 
-  const loadProxies = useCallback(async () => {
-    setProxyLoading(true);
+  const loadProxies = useCallback(async ({ silent = false } = {}) => {
+    if (silent && proxiesInFlightRef.current) return [];
+    proxiesInFlightRef.current = true;
+    if (!silent) setProxyLoading(true);
     try {
       const payload = await accountRequest("/api/proxies");
       const items = Array.isArray(payload.proxies) ? payload.proxies : [];
+      proxiesCountRef.current = items.length;
       setProxies(items);
       setProxySummary(payload.summary || {});
       setProxySelectedIds((current) => current.filter((id) => items.some((item) => item.id === id)));
       return items;
     } catch (loadError) {
-      setAccountError(loadError?.message || "Không đọc được danh sách proxy từ Gateway.");
+      if (!silent) {
+        setAccountError(loadError?.message || "Không đọc được danh sách proxy từ Gateway.");
+      }
       return [];
     } finally {
-      setProxyLoading(false);
+      proxiesInFlightRef.current = false;
+      if (!silent) setProxyLoading(false);
     }
   }, [accountRequest]);
 
@@ -2009,7 +2081,7 @@ export default function StudioShell() {
           name: proxyfbName,
           api_key: proxyfbApiKey,
           location_id: proxyfbLocationId,
-          force_change: true
+          force_change: false
         })
       });
       const proxy = payload.proxy || {};
@@ -2047,7 +2119,11 @@ export default function StudioShell() {
       });
       const summary = payload.summary || {};
       setAccountNotice("Đã thêm " + Number(summary.created || 0) + ", cập nhật " + Number(summary.updated || 0) + " ProxyFB." + (summary.errors ? " Có " + summary.errors + " key lỗi." : ""));
-      setProxyfbBulkText("");
+      if (payload.errors?.length) {
+        setAccountError(payload.errors.map((item) => "Dòng " + item.line + ": " + item.message).join("; "));
+      } else {
+        setProxyfbBulkText("");
+      }
       await Promise.all([loadProxies(), loadAccounts()]);
     } catch (submitError) {
       setAccountError(submitError?.message || "Không thể nhập ProxyFB hàng loạt.");
@@ -2209,21 +2285,10 @@ export default function StudioShell() {
     const targetNameSet = new Set(targetNames);
     if (scope === "all") return Array.from(targetNameSet);
     return accounts.filter((account) => {
-      if (!targetNameSet.has(account.name)) return false;
-      const jobStatus = accountJobs[account.name]?.status;
-      const loginJobActive = jobStatus === "queued" || jobStatus === "running";
-      if (loginJobActive || account.busy) return false;
-      if (scope === "unauthenticated") return account.login_ok !== 1;
-
-      const dispatchEligible = typeof account.dispatch_eligible === "boolean"
-        ? account.dispatch_eligible
-        : Boolean(account.scheduling)
-          && !account.cooling
-          && !account.rate_limited
-          && Number(account.used_today || 0) < Number(account.limit || 10);
-      return account.login_ok === 1
-        && account.cooldown_reason !== "risk_control"
-        && dispatchEligible;
+      if (!targetNameSet.has(account.name) || account.busy || openProfiles[account.name]) return false;
+      const status = accountJobs[account.name]?.status;
+      if (status === "queued" || status === "running") return false;
+      return scope === "muse" ? account.muse_enabled === true : account.flow_enabled === true;
     }).map((account) => account.name);
   }
 
@@ -2246,11 +2311,7 @@ export default function StudioShell() {
       return;
     }
     if (!scopedTargetNames.length) {
-      setAccountError(proxyDistributeScope === "active"
-        ? "Không có profile đang hoạt động, đủ điều kiện nhận job để chia proxy."
-        : proxyDistributeScope === "unauthenticated"
-          ? "Không có profile chưa đăng nhập, đang rảnh để chia proxy."
-          : "Chưa có profile để chia proxy.");
+      setAccountError("Không có profile đang rảnh trong nhóm đã chọn.");
       return;
     }
     if (!targetProxies.length) {
@@ -2268,8 +2329,8 @@ export default function StudioShell() {
           // yet loaded the matching server-side scope filter.
           names: scopedTargetNames,
           proxy_ids: targetProxies.map((proxy) => proxy.id),
-          active_only: proxyDistributeScope === "active",
-          unauthenticated_only: proxyDistributeScope === "unauthenticated",
+          muse_only: proxyDistributeScope === "muse",
+          flow_only: proxyDistributeScope === "flow",
         }),
       });
       const distribution = Array.isArray(payload.distribution) ? payload.distribution.filter((item) => Number(item.count || 0) > 0) : [];
@@ -2278,11 +2339,7 @@ export default function StudioShell() {
         Number(payload.skipped_profiles || payload.skipped_inactive || payload.skipped_unauthenticated || 0),
         targetNames.length - scopedTargetNames.length,
       );
-      const scopeNotice = proxyDistributeScope === "active"
-        ? " profile đang hoạt động"
-        : proxyDistributeScope === "unauthenticated"
-          ? " profile chưa đăng nhập"
-          : " profile";
+      const scopeNotice = proxyDistributeScope === "muse" ? " profile Muse" : proxyDistributeScope === "flow" ? " profile Flow" : " profile";
       setAccountNotice("Đã chia đều " + Number(payload.proxies || targetProxies.length) + " proxy cho " + Number(payload.updated || 0) + scopeNotice + " theo đúng thứ tự."
         + (skippedProfiles ? " Đã bỏ qua " + skippedProfiles + " profile không thuộc nhóm đã chọn hoặc đang bận." : "")
         + " Profile đang mở cần đóng/mở lại để nhận proxy mới."
@@ -2365,49 +2422,138 @@ export default function StudioShell() {
   }, []);
 
   useEffect(() => {
-    if (activeView !== "queue") return undefined;
-    let live = true;
-    async function refreshMuseQueue() {
-      try {
-        const params = new URLSearchParams({ limit: "200", media_type: "video" });
-        if (currentUserIsAdmin && queueOwnerFilter !== "all") {
-          const owner = queueOwnerFilter === "me" ? queueCurrentOwnerId : queueOwnerFilter;
-          if (!owner) {
-            if (live) { setMuseQueueJobs([]); setMuseQueueLoaded(true); setMuseQueueError(""); }
-            return;
-          }
-          params.set("owner_id", owner);
-        }
-        const headers = mediaHeaders();
-        if (accountAdminKey.trim()) headers["X-Gateway-Admin-Key"] = accountAdminKey.trim();
-        const response = await fetch(`/api/muse/jobs?${params}`, { cache: "no-store", headers });
-        const payload = await readJsonResponse(response, "Không tải được hàng đợi Muse");
-        if (!response.ok) throw new Error(payload.error || "Không tải được hàng đợi Muse");
-        if (live) { setMuseQueueJobs(Array.isArray(payload.jobs) ? payload.jobs : []); setMuseQueueLoaded(true); setMuseQueueError(""); }
-      } catch (error) { if (live) { setMuseQueueJobs([]); setMuseQueueLoaded(true); setMuseQueueError(error.message || "Không tải được hàng đợi Muse"); } }
+    museQueueLoadedCountRef.current = museQueueJobs.length;
+    museQueueJobsRef.current = museQueueJobs;
+  }, [museQueueJobs]);
+
+  useEffect(() => {
+    flowVideoLoadedCountRef.current = flowVideoJobs.length;
+    flowVideoJobsRef.current = flowVideoJobs;
+  }, [flowVideoJobs]);
+
+  const mergeProviderJobs = useCallback((existing, incoming) => {
+    const incomingList = Array.isArray(incoming) ? incoming : [];
+    const byId = new Map();
+    for (const item of existing) {
+      const id = String(item?.id || "");
+      if (id) byId.set(id, item);
     }
+    for (const item of incomingList) {
+      const id = String(item?.id || "");
+      if (id) byId.set(id, item);
+    }
+    return Array.from(byId.values()).sort((a, b) => {
+      const ta = Number(a?.created_at || 0) || (Date.parse(a?.submittedAt || a?.createdAt || 0) / 1000) || 0;
+      const tb = Number(b?.created_at || 0) || (Date.parse(b?.submittedAt || b?.createdAt || 0) / 1000) || 0;
+      return tb - ta;
+    });
+  }, []);
+
+  const refreshMuseQueue = useCallback(async ({ force = false, reset = false, isLive = () => true } = {}) => {
+    if (activeView !== "queue") return;
+    if (maivideoSession.loading || !maivideoSession.authenticated) return;
+    if (!force && document.visibilityState !== "visible") return;
+    try {
+      const params = new URLSearchParams({ limit: "200", offset: "0", media_type: "video", compact: "1" });
+      if (queueFilter !== "all") params.set("status", queueFilter);
+      if (queueDateStart) params.set("date_from", queueDateStart);
+      if (queueDateEnd) params.set("date_to", queueDateEnd);
+      if (currentUserIsAdmin && queueOwnerFilter !== "all") {
+        const owner = queueOwnerFilter === "me" ? queueCurrentOwnerId : queueOwnerFilter;
+        if (!owner) {
+          if (isLive()) {
+            setMuseQueueJobs([]);
+            setMuseQueueMeta({ total: 0, hasMore: false, statusCounts: null });
+            setMuseQueueLoaded(true);
+            setMuseQueueError("");
+          }
+          return;
+        }
+        params.set("owner_id", owner);
+      }
+      const headers = mediaHeaders();
+      if (accountAdminKey.trim()) headers["X-Gateway-Admin-Key"] = accountAdminKey.trim();
+      const response = await fetch(`/api/muse/jobs?${params}`, { cache: "no-store", headers });
+      const payload = await readJsonResponse(response, "Không tải được hàng đợi Muse");
+      if (!response.ok) throw new Error(payload.error || "Không tải được hàng đợi Muse");
+      if (isLive()) {
+        const incoming = Array.isArray(payload.jobs) ? payload.jobs : [];
+        setMuseQueueJobs((current) => reset ? incoming : mergeProviderJobs(current, incoming));
+        const serverTotal = Number.isFinite(Number(payload.total)) ? Number(payload.total) : incoming.length;
+        const loadedAfter = reset ? incoming.length : Math.max(museQueueLoadedCountRef.current, incoming.length);
+        const hasMore = typeof payload.has_more === "boolean"
+          ? (loadedAfter < serverTotal && (payload.has_more || loadedAfter < serverTotal))
+          : loadedAfter < serverTotal;
+        setMuseQueueMeta({
+          total: serverTotal,
+          hasMore,
+          statusCounts: payload.status_counts || null,
+        });
+        setMuseQueueLoaded(true);
+        setMuseQueueError("");
+      }
+    } catch (error) {
+      if (isLive()) {
+        if (reset) {
+          setMuseQueueJobs([]);
+          setMuseQueueMeta({ total: 0, hasMore: false, statusCounts: null });
+        }
+        setMuseQueueLoaded(true);
+        setMuseQueueError(error.message || "Không tải được hàng đợi Muse");
+      }
+    }
+  }, [accountAdminKey, activeView, currentUserIsAdmin, maivideoSession.authenticated, maivideoSession.loading, mediaHeaders, mergeProviderJobs, queueCurrentOwnerId, queueDateEnd, queueDateStart, queueFilter, queueOwnerFilter]);
+
+  useEffect(() => {
+    if (activeView !== "queue") return undefined;
+    if (maivideoSession.loading || !maivideoSession.authenticated) return undefined;
+    let live = true;
+    const isLive = () => live;
     setMuseQueueJobs([]);
+    setMuseQueueMeta({ total: 0, hasMore: false, statusCounts: null });
     setMuseQueueLoaded(false);
     setMuseQueueError("");
-    void refreshMuseQueue();
-    const timer = window.setInterval(refreshMuseQueue, 10000);
-    return () => { live = false; window.clearInterval(timer); };
-  }, [activeView, accountAdminKey, currentUserIsAdmin, mediaHeaders, queueCurrentOwnerId, queueOwnerFilter]);
+    void refreshMuseQueue({ force: true, reset: true, isLive });
+    const timer = window.setInterval(() => void refreshMuseQueue({ isLive }), 10000);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") void refreshMuseQueue({ force: true, isLive });
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      live = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [activeView, maivideoSession.authenticated, maivideoSession.loading, refreshMuseQueue]);
 
   useEffect(() => {
     if (activeView !== "queue") return;
     setFlowVideoJobs([]);
+    setFlowVideoMeta({ total: 0, hasMore: false, statusCounts: null });
     setFlowVideoLoaded(false);
     setFlowVideoError("");
-  }, [activeView, queueOwnerFilter]);
+  }, [activeView, queueDateEnd, queueDateStart, queueFilter, queueOwnerFilter]);
 
+  const flowOwnersFetchedRef = useRef("");
   const loadFlowVideoJobs = useCallback(async (quiet = false) => {
     const requestId = ++flowVideoRequestIdRef.current;
     if (!quiet) { setFlowVideoLoading(true); setFlowVideoLoaded(false); }
     try {
-      const params = new URLSearchParams({ limit: "200" });
+      const params = new URLSearchParams({ limit: "200", offset: "0" });
+      if (activeView === "queue") {
+        params.set("compact", "1");
+        if (queueFilter !== "all") params.set("status", queueFilter);
+        if (queueDateStart) params.set("date_from", queueDateStart);
+        if (queueDateEnd) params.set("date_to", queueDateEnd);
+      }
       if (activeView === "queue" && currentUserIsAdmin) {
         params.set("owner_id", queueOwnerFilter);
+        const ownerKey = `${queueOwnerFilter}:${currentUserIsAdmin}`;
+        if (quiet && flowOwnersFetchedRef.current === ownerKey) {
+          params.set("include_owners", "0");
+        } else {
+          flowOwnersFetchedRef.current = ownerKey;
+        }
       }
       const response = await fetch(`/api/flow/videos/jobs?${params}`, {
         cache: "no-store",
@@ -2416,26 +2562,267 @@ export default function StudioShell() {
       const payload = await readJsonResponse(response, "Không tải được hàng đợi video Flow");
       if (!response.ok) throw new Error(payload.error || "Không tải được hàng đợi video Flow");
       if (requestId !== flowVideoRequestIdRef.current) return [];
-      setFlowVideoJobs(Array.isArray(payload.jobs) ? payload.jobs : []);
+      const incoming = Array.isArray(payload.jobs) ? payload.jobs : [];
+      setFlowVideoJobs((current) => (!quiet ? incoming : mergeProviderJobs(current, incoming)));
+      const serverTotal = Number.isFinite(Number(payload.total)) ? Number(payload.total) : incoming.length;
+      const loadedAfter = !quiet ? incoming.length : Math.max(flowVideoLoadedCountRef.current, incoming.length);
+      const hasMore = typeof payload.has_more === "boolean"
+        ? (loadedAfter < serverTotal && (payload.has_more || loadedAfter < serverTotal))
+        : loadedAfter < serverTotal;
+      setFlowVideoMeta({
+        total: serverTotal,
+        hasMore,
+        statusCounts: payload.status_counts || null,
+      });
       if (Array.isArray(payload.owners)) setFlowQueueOwners(payload.owners);
       else if (!currentUserIsAdmin) setFlowQueueOwners([]);
       setFlowVideoLoaded(true);
       setFlowVideoError("");
-      return payload.jobs || [];
+      return incoming;
     } catch (loadError) {
       if (requestId !== flowVideoRequestIdRef.current) return [];
       setFlowVideoLoaded(true);
       if (!quiet) {
         setFlowVideoJobs([]);
+        setFlowVideoMeta({ total: 0, hasMore: false, statusCounts: null });
         setFlowVideoError(loadError?.message || "Không tải được hàng đợi video Flow.");
       }
       return [];
     } finally {
       if (!quiet && requestId === flowVideoRequestIdRef.current) setFlowVideoLoading(false);
     }
-  }, [activeView, currentUserIsAdmin, mediaHeaders, queueOwnerFilter]);
+  }, [activeView, currentUserIsAdmin, mediaHeaders, mergeProviderJobs, queueDateEnd, queueDateStart, queueFilter, queueOwnerFilter]);
 
-  function loadFlowJobIntoComposer(job) {
+  const loadMoreQueueJobs = useCallback(async () => {
+    if (queueLoadingMore || !hasMoreFromServer) return false;
+    setQueueLoadingMore(true);
+    let loadedAny = false;
+    try {
+      const headers = mediaHeaders();
+      if (accountAdminKey.trim()) headers["X-Gateway-Admin-Key"] = accountAdminKey.trim();
+      const tasks = [];
+      if (hasMoreMuseFromServer) {
+        const params = new URLSearchParams({
+          limit: "200",
+          offset: String(museQueueLoadedCountRef.current),
+          media_type: "video",
+          compact: "1",
+        });
+        if (queueFilter !== "all") params.set("status", queueFilter);
+        if (queueDateStart) params.set("date_from", queueDateStart);
+        if (queueDateEnd) params.set("date_to", queueDateEnd);
+        if (currentUserIsAdmin && queueOwnerFilter !== "all") {
+          const owner = queueOwnerFilter === "me" ? queueCurrentOwnerId : queueOwnerFilter;
+          if (owner) params.set("owner_id", owner);
+        }
+        tasks.push((async () => {
+          const response = await fetch(`/api/muse/jobs?${params}`, { cache: "no-store", headers });
+          const payload = await readJsonResponse(response, "Không tải thêm được hàng đợi Muse");
+          if (!response.ok) throw new Error(payload.error || "Không tải thêm được hàng đợi Muse");
+          const incoming = Array.isArray(payload.jobs) ? payload.jobs : [];
+          if (incoming.length) loadedAny = true;
+          const nextCount = museQueueLoadedCountRef.current + incoming.length;
+          setMuseQueueJobs((current) => mergeProviderJobs(current, incoming));
+          const serverTotal = Number.isFinite(Number(payload.total)) ? Number(payload.total) : nextCount;
+          setMuseQueueMeta({
+            total: serverTotal,
+            hasMore: incoming.length > 0 && nextCount < serverTotal,
+            statusCounts: payload.status_counts || null,
+          });
+        })());
+      }
+      if (hasMoreFlowFromServer) {
+        const params = new URLSearchParams({
+          limit: "200",
+          offset: String(flowVideoLoadedCountRef.current),
+          compact: "1",
+          include_owners: "0",
+        });
+        if (queueFilter !== "all") params.set("status", queueFilter);
+        if (queueDateStart) params.set("date_from", queueDateStart);
+        if (queueDateEnd) params.set("date_to", queueDateEnd);
+        if (currentUserIsAdmin) params.set("owner_id", queueOwnerFilter);
+        tasks.push((async () => {
+          const response = await fetch(`/api/flow/videos/jobs?${params}`, { cache: "no-store", headers: mediaHeaders() });
+          const payload = await readJsonResponse(response, "Không tải thêm được hàng đợi Flow");
+          if (!response.ok) throw new Error(payload.error || "Không tải thêm được hàng đợi Flow");
+          const incoming = Array.isArray(payload.jobs) ? payload.jobs : [];
+          if (incoming.length) loadedAny = true;
+          const nextCount = flowVideoLoadedCountRef.current + incoming.length;
+          setFlowVideoJobs((current) => mergeProviderJobs(current, incoming));
+          const serverTotal = Number.isFinite(Number(payload.total)) ? Number(payload.total) : nextCount;
+          setFlowVideoMeta({
+            total: serverTotal,
+            hasMore: incoming.length > 0 && nextCount < serverTotal,
+            statusCounts: payload.status_counts || null,
+          });
+        })());
+      }
+      await Promise.all(tasks);
+      return loadedAny;
+    } catch (loadMoreError) {
+      setQueueSyncError(loadMoreError?.message || "Không tải thêm được lịch sử từ server.");
+      return false;
+    } finally {
+      setQueueLoadingMore(false);
+    }
+  }, [
+    accountAdminKey,
+    currentUserIsAdmin,
+    hasMoreFlowFromServer,
+    hasMoreFromServer,
+    hasMoreMuseFromServer,
+    mediaHeaders,
+    mergeProviderJobs,
+    queueCurrentOwnerId,
+    queueDateEnd,
+    queueDateStart,
+    queueFilter,
+    queueLoadingMore,
+    queueOwnerFilter,
+  ]);
+
+  const loadAllRemainingQueueJobs = useCallback(async () => {
+    let mergedMuse = museQueueJobsRef.current;
+    let mergedFlow = flowVideoJobsRef.current;
+    const headers = mediaHeaders();
+    if (accountAdminKey.trim()) headers["X-Gateway-Admin-Key"] = accountAdminKey.trim();
+    const maxPages = 40;
+    const pageLimit = 500;
+    const tasks = [];
+
+    if (hasMoreMuseFromServer) {
+      tasks.push((async () => {
+        let offset = museQueueLoadedCountRef.current;
+        let lastServerTotal = offset;
+        let lastStatusCounts = null;
+        for (let page = 0; page < maxPages; page += 1) {
+          const params = new URLSearchParams({
+            limit: String(pageLimit),
+            offset: String(offset),
+            media_type: "video",
+            compact: "1",
+          });
+          if (queueFilter !== "all") params.set("status", queueFilter);
+          if (queueDateStart) params.set("date_from", queueDateStart);
+          if (queueDateEnd) params.set("date_to", queueDateEnd);
+          if (currentUserIsAdmin && queueOwnerFilter !== "all") {
+            const owner = queueOwnerFilter === "me" ? queueCurrentOwnerId : queueOwnerFilter;
+            if (!owner) break;
+            params.set("owner_id", owner);
+          }
+          const response = await fetch(`/api/muse/jobs?${params}`, { cache: "no-store", headers });
+          const payload = await readJsonResponse(response, "Không tải toàn bộ hàng đợi Muse");
+          if (!response.ok) throw new Error(payload.error || "Không tải toàn bộ hàng đợi Muse");
+          const incoming = Array.isArray(payload.jobs) ? payload.jobs : [];
+          lastStatusCounts = payload.status_counts || lastStatusCounts;
+          if (!incoming.length) {
+            lastServerTotal = Number.isFinite(Number(payload.total)) ? Number(payload.total) : offset;
+            break;
+          }
+          mergedMuse = mergeProviderJobs(mergedMuse, incoming);
+          offset += incoming.length;
+          lastServerTotal = Number.isFinite(Number(payload.total)) ? Number(payload.total) : offset;
+          if (offset >= lastServerTotal) break;
+        }
+        museQueueJobsRef.current = mergedMuse;
+        museQueueLoadedCountRef.current = mergedMuse.length;
+        setMuseQueueJobs(mergedMuse);
+        setMuseQueueMeta((current) => ({
+          total: lastServerTotal,
+          hasMore: mergedMuse.length < lastServerTotal,
+          statusCounts: lastStatusCounts || current.statusCounts,
+        }));
+      })());
+    }
+
+    if (hasMoreFlowFromServer) {
+      tasks.push((async () => {
+        let offset = flowVideoLoadedCountRef.current;
+        let lastServerTotal = offset;
+        let lastStatusCounts = null;
+        for (let page = 0; page < maxPages; page += 1) {
+          const params = new URLSearchParams({
+            limit: String(pageLimit),
+            offset: String(offset),
+            compact: "1",
+            include_owners: "0",
+          });
+          if (queueFilter !== "all") params.set("status", queueFilter);
+          if (queueDateStart) params.set("date_from", queueDateStart);
+          if (queueDateEnd) params.set("date_to", queueDateEnd);
+          if (currentUserIsAdmin) params.set("owner_id", queueOwnerFilter);
+          const response = await fetch(`/api/flow/videos/jobs?${params}`, { cache: "no-store", headers: mediaHeaders() });
+          const payload = await readJsonResponse(response, "Không tải toàn bộ hàng đợi Flow");
+          if (!response.ok) throw new Error(payload.error || "Không tải toàn bộ hàng đợi Flow");
+          const incoming = Array.isArray(payload.jobs) ? payload.jobs : [];
+          lastStatusCounts = payload.status_counts || lastStatusCounts;
+          if (!incoming.length) {
+            lastServerTotal = Number.isFinite(Number(payload.total)) ? Number(payload.total) : offset;
+            break;
+          }
+          mergedFlow = mergeProviderJobs(mergedFlow, incoming);
+          offset += incoming.length;
+          lastServerTotal = Number.isFinite(Number(payload.total)) ? Number(payload.total) : offset;
+          if (offset >= lastServerTotal) break;
+        }
+        flowVideoJobsRef.current = mergedFlow;
+        flowVideoLoadedCountRef.current = mergedFlow.length;
+        setFlowVideoJobs(mergedFlow);
+        setFlowVideoMeta((current) => ({
+          total: lastServerTotal,
+          hasMore: mergedFlow.length < lastServerTotal,
+          statusCounts: lastStatusCounts || current.statusCounts,
+        }));
+      })());
+    }
+
+    await Promise.all(tasks);
+    return { museJobs: mergedMuse, flowJobs: mergedFlow };
+  }, [
+    accountAdminKey,
+    currentUserIsAdmin,
+    hasMoreFlowFromServer,
+    hasMoreMuseFromServer,
+    mediaHeaders,
+    mergeProviderJobs,
+    queueCurrentOwnerId,
+    queueDateEnd,
+    queueDateStart,
+    queueFilter,
+    queueOwnerFilter,
+  ]);
+
+  const fetchFlowJobDetails = useCallback(async (job) => {
+    const id = String(job?.id || "").trim();
+    if (!id || (!job?.prompt_truncated && Array.isArray(job?.reference_images) && job.reference_images.length >= Number(job?.reference_count || 0))) {
+      return job;
+    }
+    try {
+      const response = await fetch(`/api/flow/videos/jobs/${encodeURIComponent(id)}/details`, {
+        cache: "no-store",
+        headers: mediaHeaders(),
+        signal: AbortSignal.timeout(15000),
+      });
+      const details = await readJsonResponse(response, "Không tải được chi tiết video Flow");
+      if (!response.ok) return job;
+      return {
+        ...job,
+        ...details,
+        id,
+        source: "flow",
+        videoUrl: details.result_url || job.videoUrl || job.result_url || null,
+        referenceImages: Array.isArray(details.reference_images) ? details.reference_images : job.referenceImages || [],
+        referenceImageNames: Array.isArray(details.reference_image_names) ? details.reference_image_names : job.referenceImageNames || [],
+        prompt_truncated: false,
+      };
+    } catch {
+      return job;
+    }
+  }, [mediaHeaders]);
+
+  async function loadFlowJobIntoComposer(rawJob) {
+    const job = rawJob?.prompt_truncated ? await fetchFlowJobDetails(rawJob) : rawJob;
     const prompt = String(job?.prompt || "").trim();
     if (!prompt) return;
     setJobInfo(null);
@@ -2476,7 +2863,8 @@ export default function StudioShell() {
     selectView("batch");
   }
 
-  async function recreateFlowJob(job) {
+  async function recreateFlowJob(rawJob) {
+    const job = rawJob?.prompt_truncated ? await fetchFlowJobDetails(rawJob) : rawJob;
     const id = String(job?.id || "");
     const prompt = String(job?.prompt || "").trim();
     if (!id || !prompt || flowActionJobId) return;
@@ -2670,13 +3058,39 @@ export default function StudioShell() {
       setMediaError("Mỗi lần chỉ có thể thêm tối đa 30 ảnh tham chiếu.");
       return;
     }
+    const useFlowCompression = videoProvider === "flow";
+    if (useFlowCompression) {
+      const oversizedRaw = imageFiles.find((file) => Number(file.size || 0) > CLIENT_MAX_RAW_INPUT_BYTES);
+      if (oversizedRaw) {
+        setMediaError(`Ảnh "${oversizedRaw.name || "không tên"}" quá lớn (tối đa 100 MB trước khi nén).`);
+        return;
+      }
+    }
 
     setMediaUploading(true);
     setMediaError("");
     setMediaNotice("");
     try {
+      let uploadFiles = imageFiles;
+      let compressionNote = "";
+      if (useFlowCompression) {
+        const prepared = await compressReferenceImageFiles(imageFiles, "flow", {
+          existingCount: selectedMediaIds.length + inheritedReferenceUrls.length,
+        });
+        const oversizedAfterCompress = prepared.files.find(
+          (file) => Number(file.size || 0) > MAX_REFERENCE_IMAGE_BYTES
+        );
+        if (oversizedAfterCompress) {
+          throw new Error(`Ảnh "${oversizedAfterCompress.name || "không tên"}" vẫn vượt 25 MB sau khi nén.`);
+        }
+        uploadFiles = prepared.files;
+        if (prepared.compressedCount > 0 && prepared.compressedBytes < prepared.originalBytes) {
+          compressionNote = " (đã tự nén ảnh phù hợp Flow)";
+        }
+      }
+
       const formData = new FormData();
-      imageFiles.forEach((file) => formData.append("files", file, file.name || "reference-image.png"));
+      uploadFiles.forEach((file) => formData.append("files", file, file.name || "reference-image.png"));
       const response = await fetch("/api/media/upload", {
         method: "POST",
         cache: "no-store",
@@ -2698,15 +3112,15 @@ export default function StudioShell() {
         : payload.item
           ? [payload.item]
           : [];
-      rememberUploadedMediaNames(uploadedItems, imageFiles);
+      rememberUploadedMediaNames(uploadedItems, uploadFiles);
       const uploadedIds = uploadedItems.map(getMediaItemId).filter(Boolean);
       const refreshedItems = await loadMediaImages();
       const availableIds = new Set(refreshedItems.map(getMediaItemId));
       const selectableIds = uploadedIds.filter((id) => availableIds.has(id));
       setSelectedMediaIds((current) => Array.from(new Set([...current, ...selectableIds])).slice(0, 30));
-      const uploadedCount = Number(payload.uploaded_count || uploadedItems.length || imageFiles.length);
+      const uploadedCount = Number(payload.uploaded_count || uploadedItems.length || uploadFiles.length);
       setMediaNotice(
-        "Đã thêm " + uploadedCount + " ảnh vào thư viện và chọn làm ảnh tham chiếu." +
+        "Đã thêm " + uploadedCount + " ảnh vào thư viện và chọn làm ảnh tham chiếu" + compressionNote + "." +
         (selectableIds.length < uploadedIds.length ? " Một số ảnh chưa hiện trong phiên hiện tại." : "")
       );
     } catch (uploadError) {
@@ -2716,7 +3130,14 @@ export default function StudioShell() {
     } finally {
       setMediaUploading(false);
     }
-  }, [loadMediaImages, mediaHeaders, rememberUploadedMediaNames]);
+  }, [
+    inheritedReferenceUrls.length,
+    loadMediaImages,
+    mediaHeaders,
+    rememberUploadedMediaNames,
+    selectedMediaIds.length,
+    videoProvider,
+  ]);
 
   function handleMediaFileInput(event) {
     uploadMediaFiles(event.target.files);
@@ -2751,13 +3172,21 @@ export default function StudioShell() {
   }, [activeView, uploadMediaFiles]);
 
   useEffect(() => {
-    // Keep Flow video jobs polled while Studio is open so credit reservations
-    // settle as soon as a downloaded result or terminal failure is available,
-    // even if the user has switched to another Studio view.
+    if (maivideoSession.loading || !maivideoSession.authenticated) return undefined;
+    if (activeView !== "queue" && !(activeView === "batch" && videoProvider === "flow")) return undefined;
     void loadFlowVideoJobs(true);
-    const refreshTimer = window.setInterval(() => void loadFlowVideoJobs(true), 10000);
-    return () => window.clearInterval(refreshTimer);
-  }, [loadFlowVideoJobs]);
+    const refreshTimer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void loadFlowVideoJobs(true);
+    }, 10000);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") void loadFlowVideoJobs(true);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearInterval(refreshTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [activeView, loadFlowVideoJobs, maivideoSession.authenticated, maivideoSession.loading, videoProvider]);
 
   useEffect(() => {
     if (!mediaPanelOpen) return undefined;
@@ -2830,15 +3259,24 @@ export default function StudioShell() {
     }
   }, [pathname]);
 
-  const loadAccounts = useCallback(async () => {
-    setAccountsLoading(true);
+  const loadAccounts = useCallback(async ({ silent = false } = {}) => {
+    if (silent && accountsInFlightRef.current) return;
+    const requestSeq = ++accountsRequestSeqRef.current;
+    accountsInFlightRef.current = true;
+    setAccountsRefreshing(true);
+    if (!silent) setAccountsLoading(true);
     try {
-      const [accountsPayload, jobsPayload] = await Promise.all([
-        accountRequest("/api/accounts"),
-        accountRequest("/api/accounts/jobs")
-      ]);
+      const accountsPayload = await accountRequest("/api/accounts?include_jobs=1");
+      let jobsPayload = accountsPayload;
+      if (!accountsPayload?.jobs || typeof accountsPayload.jobs !== "object"
+        || !accountsPayload?.open_profiles || typeof accountsPayload.open_profiles !== "object") {
+        jobsPayload = await accountRequest("/api/accounts/jobs");
+      }
+      if (requestSeq !== accountsRequestSeqRef.current) return;
       const nextAccounts = Array.isArray(accountsPayload.accounts) ? accountsPayload.accounts : [];
-      const nextJobs = jobsPayload.jobs && typeof jobsPayload.jobs === "object" ? jobsPayload.jobs : {};
+      const nextJobs = jobsPayload.jobs && typeof jobsPayload.jobs === "object"
+        ? { ...jobsPayload.jobs }
+        : {};
       // A newer successful verification supersedes a historical login failure.
       for (const account of nextAccounts) {
         const job = nextJobs[account.name];
@@ -2848,19 +3286,27 @@ export default function StudioShell() {
         }
       }
       const nextOpenProfiles = jobsPayload.open_profiles && typeof jobsPayload.open_profiles === "object" ? jobsPayload.open_profiles : {};
+      const nextAccountNames = new Set(nextAccounts.map((account) => account.name));
+      accountsCountRef.current = nextAccounts.length;
       setAccounts(nextAccounts);
       setAccountJobs(nextJobs);
       setOpenProfiles(nextOpenProfiles);
       setSelectedAccountNames((current) => current.filter((name) => {
-        const exists = nextAccounts.some((account) => account.name === name);
+        if (!nextAccountNames.has(name)) return false;
         const jobStatus = nextJobs[name]?.status;
-        return exists && jobStatus !== "queued" && jobStatus !== "running";
+        return jobStatus !== "queued" && jobStatus !== "running";
       }));
       setAccountError("");
     } catch (loadError) {
-      setAccountError(loadError?.message || "Không đọc được danh sách tài khoản từ Gateway.");
+      if (requestSeq === accountsRequestSeqRef.current && (!silent || !accountsCountRef.current)) {
+        setAccountError(loadError?.message || "Không đọc được danh sách tài khoản từ Gateway.");
+      }
     } finally {
-      setAccountsLoading(false);
+      accountsInFlightRef.current = false;
+      if (requestSeq === accountsRequestSeqRef.current) {
+        setAccountsRefreshing(false);
+        setAccountsLoading(false);
+      }
     }
   }, [accountRequest]);
 
@@ -2888,16 +3334,65 @@ export default function StudioShell() {
     proxyRenameSubmitting, proxyfbSubmitting, proxyfbBulkSubmitting, proxyfbRotatingId, proxyfbBulkRotating]);
 
   useEffect(() => {
+    activeViewRef.current = activeView;
+  }, [activeView]);
+
+  useEffect(() => {
     if (activeView !== "accounts" && activeView !== "proxies") return undefined;
-    loadAccounts();
-    loadProxies();
-    const refreshTimer = window.setInterval(loadAccounts, hasProfileSync || hasAccountLoginJob ? 2000 : 8000);
-    const proxyRefreshTimer = window.setInterval(loadProxies, 15000);
-    return () => {
-      window.clearInterval(refreshTimer);
-      window.clearInterval(proxyRefreshTimer);
+    let cancelled = false;
+    let timerId = null;
+    const pollIntervalMs = hasProfileSync || hasAccountLoginJob ? 3000 : 10000;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      timerId = window.setTimeout(async () => {
+        if (cancelled) return;
+        if (document.visibilityState === "visible") {
+          await loadAccounts({ silent: true });
+        }
+        scheduleNext();
+      }, pollIntervalMs);
     };
-  }, [activeView, hasAccountLoginJob, hasProfileSync, loadAccounts, loadProxies]);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void loadAccounts({ silent: true });
+      }
+    };
+
+    void loadAccounts({ silent: accountsCountRef.current > 0 });
+    scheduleNext();
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, [activeView, hasAccountLoginJob, hasProfileSync, loadAccounts]);
+
+  useEffect(() => {
+    if (activeView !== "accounts" && activeView !== "proxies") return undefined;
+    let cancelled = false;
+    let timerId = null;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      timerId = window.setTimeout(async () => {
+        if (cancelled) return;
+        if (document.visibilityState === "visible") {
+          await loadProxies({ silent: true });
+        }
+        scheduleNext();
+      }, 20000);
+    };
+
+    void loadProxies({ silent: proxiesCountRef.current > 0 });
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [activeView, loadProxies]);
 
   useEffect(() => {
     if (activeView !== "proxies") return undefined;
@@ -2944,32 +3439,35 @@ export default function StudioShell() {
     // interval left the stale "Gateway chưa kết nối" banner visible long
     // after port 8200 had recovered; retry more quickly and refresh when the
     // operator returns to this tab.
-    const refreshTimer = window.setInterval(loadServices, 5000);
-    const refreshOnFocus = () => loadServices();
+    const refreshTimer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void loadServices({ silent: true });
+    }, 10000);
+    const refreshOnFocus = () => {
+      if (document.visibilityState === "visible") void loadServices({ silent: true });
+    };
     window.addEventListener("focus", refreshOnFocus);
+    document.addEventListener("visibilitychange", refreshOnFocus);
     return () => {
       window.clearInterval(refreshTimer);
       window.removeEventListener("focus", refreshOnFocus);
+      document.removeEventListener("visibilitychange", refreshOnFocus);
     };
   }, [loadServices]);
 
   useEffect(() => {
     loadMaiVideoSession();
-    const refreshTimer = window.setInterval(loadMaiVideoSession, 30000);
+    const refreshTimer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void loadMaiVideoSession();
+    }, 30000);
     return () => window.clearInterval(refreshTimer);
   }, [loadMaiVideoSession]);
 
   useEffect(() => {
-    if (maivideoSession.loading) return undefined;
-    if (!maivideoSession.authenticated) {
-      maivideoUsageRequestIdRef.current += 1;
-      setMaivideoUsage({ loading: false, data: null, error: "", userKey: "" });
-      return undefined;
-    }
-    void loadMaiVideoUsage();
-    const refreshTimer = window.setInterval(loadMaiVideoUsage, 60000);
-    return () => window.clearInterval(refreshTimer);
-  }, [loadMaiVideoUsage, maivideoSession.authenticated, maivideoSession.loading]);
+    // Credit balance polling is disabled; image and video generation run without credit accounting.
+    maivideoUsageRequestIdRef.current += 1;
+    setMaivideoUsage({ loading: false, data: null, error: "", userKey: "" });
+    return undefined;
+  }, [maivideoSession.authenticated, maivideoSession.loading]);
 
   useEffect(() => {
     if (maivideoSession.loading) return;
@@ -3051,8 +3549,14 @@ export default function StudioShell() {
     if (!hydrated || hydratedIdentity !== currentJobsStorageKey) return undefined;
     let cancelled = false;
     let syncInFlight = false;
+    let skippedWhileOnAccounts = false;
     const syncGatewayJobs = async () => {
       if (cancelled || syncInFlight) return;
+      if (activeViewRef.current === "accounts" || activeViewRef.current === "proxies") {
+        skippedWhileOnAccounts = true;
+        return;
+      }
+      skippedWhileOnAccounts = false;
       syncInFlight = true;
       try {
         const headers = { Accept: "application/json" };
@@ -3205,6 +3709,11 @@ export default function StudioShell() {
     const refreshWhenForeground = () => {
       if (document.visibilityState === "visible") void syncGatewayJobs();
     };
+    const refreshOnViewLeave = () => {
+      if (skippedWhileOnAccounts && document.visibilityState === "visible") {
+        void syncGatewayJobs();
+      }
+    };
 
     syncGatewayJobs();
     // The compact per-task status poll below already refreshes active jobs
@@ -3212,10 +3721,13 @@ export default function StudioShell() {
     // includes historical prompts, so keep that heavier reconciliation at a
     // lower cadence to avoid repeatedly serializing queue history. Active task
     // state is already polled separately every five seconds.
-    const refreshTimer = window.setInterval(syncGatewayJobs, 60000);
+    const refreshTimer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void syncGatewayJobs();
+    }, 60000);
     window.addEventListener("focus", refreshWhenForeground);
     window.addEventListener("pageshow", refreshWhenForeground);
     window.addEventListener("online", refreshWhenForeground);
+    window.addEventListener("popstate", refreshOnViewLeave);
     document.addEventListener("visibilitychange", refreshWhenForeground);
     return () => {
       cancelled = true;
@@ -3223,6 +3735,7 @@ export default function StudioShell() {
       window.removeEventListener("focus", refreshWhenForeground);
       window.removeEventListener("pageshow", refreshWhenForeground);
       window.removeEventListener("online", refreshWhenForeground);
+      window.removeEventListener("popstate", refreshOnViewLeave);
       document.removeEventListener("visibilitychange", refreshWhenForeground);
     };
   }, [accountAdminKey, currentJobsStorageKey, currentUserIsAdmin, hydrated, hydratedIdentity, queueOwnerFilter]);
@@ -3430,56 +3943,12 @@ export default function StudioShell() {
     loadAccounts();
   }
 
-  async function submitBulkAccounts(event) {
-    event.preventDefault();
-    setAccountNotice("");
-    setAccountError("");
-    if (bulkAccounts.errors.length) {
-      setAccountError(bulkAccounts.errors.slice(0, 3).join(" · "));
-      return;
-    }
-    if (!bulkAccounts.accounts.length) {
-      setAccountError("Hãy nhập ít nhất một dòng tài khoản.");
-      return;
-    }
-    if (bulkAccounts.accounts.length > 50) {
-      setAccountError("Mỗi lần tối đa 50 tài khoản để Gateway không mở quá nhiều trình duyệt cùng lúc.");
-      return;
-    }
-    setAccountSubmitting(true);
-    try {
-      const payload = await accountRequest("/api/accounts/bulk", {
-        method: "POST",
-        body: JSON.stringify({ accounts: bulkAccounts.accounts })
-      });
-      const summary = payload.summary || {};
-      const results = Array.isArray(payload.results) ? payload.results : [];
-      const accepted = Number(summary.accepted || 0);
-      const savedOnly = results.filter((item) => item.status === "accepted" && item.mode === "credentials-only").length;
-      const queued = Math.max(0, accepted - savedOnly);
-      const accountNoticeParts = [];
-      if (savedOnly) accountNoticeParts.push("Đã lưu credential cho " + savedOnly + " profile đang hoạt động.");
-      if (queued) accountNoticeParts.push("Đã xếp đăng nhập " + queued + "/" + (summary.total || bulkAccounts.accounts.length) + " tài khoản; Gateway có thể đăng nhập tối đa " + Number(payload.login_concurrency || 2) + " profile cùng lúc.");
-      if (!accountNoticeParts.length) accountNoticeParts.push("Không có tài khoản nào được tiếp nhận.");
-      setAccountNotice(accountNoticeParts.join(" "));
-      if (summary.failed) {
-        const failedEmails = results.filter((item) => item.status === "failed").map((item) => item.email || item.name).filter(Boolean).slice(0, 4);
-        setAccountError(summary.failed + " dòng bị từ chối" + (failedEmails.length ? ": " + failedEmails.join(", ") : "."));
-      }
-      setBulkAccountText("");
-      await loadAccounts();
-    } catch (bulkError) {
-      setAccountError(bulkError?.message || "Không thể khởi tạo danh sách tài khoản.");
-    } finally {
-      setAccountSubmitting(false);
-    }
-  }
 
   async function createManualProfile(event) {
     event.preventDefault();
     const identifier = manualProfileIdentifier.trim();
     if (!identifier) {
-      setAccountError("Nhập email Google hoặc tên profile.");
+      setAccountError("Nhập email hoặc tên profile.");
       return;
     }
     setManualProfileSubmitting(true);
@@ -3494,18 +3963,19 @@ export default function StudioShell() {
       setManualProfileIdentifier("");
       setAccountProfileActionName(createdProfile.name);
       try {
+        if (manualProxyId) {
+          await accountRequest("/api/accounts/" + encodeURIComponent(createdProfile.name), {
+            method: "PATCH",
+            body: JSON.stringify({ proxy_id: manualProxyId }),
+          });
+        }
         await accountRequest(
           "/api/accounts/" + encodeURIComponent(createdProfile.name) + "/open-profile",
           { method: "POST" },
         );
         setAccountNotice(
           "Đã tạo và mở profile " + (createdProfile.email || createdProfile.name)
-          + " cho " + (
-            manualProfilePurpose === "both" ? "Dola và Muse"
-              : manualProfilePurpose === "muse" ? "Muse"
-                : manualProfilePurpose === "flow" ? "Google Flow"
-                  : "Dola"
-          )
+          + " cho " + (manualProfilePurpose === "muse" ? "Muse" : "Google Flow")
           + ". Gateway đã mở trang phù hợp để bạn đăng nhập.",
         );
       } catch (openError) {
@@ -3525,62 +3995,8 @@ export default function StudioShell() {
     }
   }
 
-  async function verifyAccount(name) {
-    const account = accounts.find((item) => item.name === name);
-    const label = account?.email || name;
-    setAccountNotice("");
-    setAccountError("");
-    setAccountVerifyingName(name);
-    setAccountNotice("Đang kiểm tra session của " + label + "...");
-    try {
-      const payload = await accountRequest("/api/accounts/" + encodeURIComponent(name) + "/verify", { method: "POST" });
-      setAccountNotice(label + (payload.ok ? " đang hoạt động." : " đã hết phiên hoặc chưa đăng nhập."));
-      await loadAccounts();
-    } catch (verifyError) {
-      setAccountError(verifyError?.message || "Không thể kiểm tra session.");
-    } finally {
-      setAccountVerifyingName("");
-      window.setTimeout(() => {
-        document.querySelector(".account-banner")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      }, 0);
-    }
-  }
 
-  async function reloginAccountWithGmail(name) {
-    const account = accounts.find((item) => item.name === name);
-    const label = account?.email || name;
-    const riskControlled = account?.cooldown_reason === "risk_control";
-    if (!account || (account.login_ok === 1 && !riskControlled)) {
-      setAccountError("Tài khoản đang hoạt động hoặc không còn trong danh sách.");
-      return;
-    }
-    if (!window.confirm(
-      "Đăng nhập lại Dola cho " + label + " bằng Gmail đang có trong đúng profile Chromium? "
-      + "Gateway sẽ truy cập dola.com, mở đăng nhập Google và giữ nguyên profile hiện tại."
-    )) return;
 
-    setAccountSessionReloginName(name);
-    setAccountNotice("Đang xếp đăng nhập lại Gmail trong profile của " + label + "...");
-    setAccountError("");
-    try {
-      await accountRequest(
-        "/api/accounts/" + encodeURIComponent(name) + "/relogin-session",
-        { method: "POST" }
-      );
-      setAccountNotice(
-        "Đã xếp đăng nhập lại " + label + ". Gateway sẽ mở đúng profile, truy cập dola.com, "
-        + "chọn tài khoản Google đang đăng nhập và chỉ bật điều phối sau khi session Dola hợp lệ."
-      );
-      await loadAccounts();
-    } catch (reloginError) {
-      setAccountError(reloginError?.message || "Không thể xếp đăng nhập lại bằng Gmail trong profile.");
-    } finally {
-      setAccountSessionReloginName("");
-      window.setTimeout(() => {
-        document.querySelector(".account-banner")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      }, 0);
-    }
-  }
 
   async function openAccountProfile(name) {
     setAccountNotice("");
@@ -3590,7 +4006,9 @@ export default function StudioShell() {
       await accountRequest("/api/accounts/" + encodeURIComponent(name) + "/open-profile", { method: "POST" });
       await loadAccounts();
     } catch (openError) {
-      setAccountError(openError?.message || "Không thể mở profile Chromium.");
+      const message = openError?.message || "Không thể mở profile Chromium.";
+      setAccountError(message);
+      if (activeView === "queue") setError(message);
     } finally {
       setAccountProfileActionName("");
     }
@@ -3624,150 +4042,13 @@ export default function StudioShell() {
     }
   }
 
-  function accountAutomaticPauseReason(account) {
-    if (!account) return "";
-    if (account.cooling) {
-      return account.cooldown_reason === "provider_busy"
-        ? "Dola đang quá tải"
-        : "Dola risk-control";
-    }
-    if (account.rate_limited) return "Dola rate-limit";
-    const limit = Number(account.limit || 10);
-    if (Number(account.used_today || 0) >= limit) return "đã hết lượt nội bộ hôm nay";
-    if (account.login_ok === false || account.login_ok === 0 || account.login_ok === "0") {
-      return "session Dola hết hạn";
-    }
-    return "";
-  }
 
-  function accountCannotBeManuallyEnabled(account) {
-    // Risk-control and rate-limit can be cleared only through the existing
-    // explicit confirmation flow. A cached credit balance is informational.
-    return Boolean(accountAutomaticPauseReason(account))
-      && !account?.cooling
-      && !account?.rate_limited;
-  }
 
-  function accountEffectivelyScheduled(account) {
-    return Boolean(account?.scheduling) && !accountAutomaticPauseReason(account);
-  }
 
-  async function setAccountScheduling(name, scheduling) {
-    const account = accounts.find((item) => item.name === name);
-    const temporaryBlock = Boolean(account?.cooling || account?.rate_limited);
-    if (scheduling && accountCannotBeManuallyEnabled(account)) {
-      setAccountError(
-        "Chưa thể bật điều phối cho " + (account?.email || name) + ": "
-        + accountAutomaticPauseReason(account) + ". Hệ thống sẽ tự khôi phục khi trạng thái được gỡ."
-      );
-      return;
-    }
-    if (scheduling && temporaryBlock) {
-      const label = account?.email || name;
-      const reason = account?.cooling
-        ? (account.cooldown_reason === "provider_busy" ? "Dola quá tải" : "risk-control")
-        : "rate-limit";
-      if (!window.confirm(
-        "Bật lại điều phối cho " + label + " và xoá trạng thái " + reason + "? "
-        + "Chỉ xác nhận nếu bạn vừa tự kiểm tra và tạo video thành công bằng profile này."
-      )) return;
-    }
-    try {
-      if (scheduling) {
-        setAccountNotice("Đang xác minh session Dola của " + (account?.email || name) + " trước khi bật điều phối...");
-      }
-      await accountRequest("/api/accounts/" + encodeURIComponent(name), {
-        method: "PATCH",
-        body: JSON.stringify({ scheduling })
-      });
-      await loadAccounts();
-    } catch (scheduleError) {
-      setAccountError(scheduleError?.message || "Không thể cập nhật điều phối tài khoản.");
-      await loadAccounts();
-    }
-  }
 
-  async function updateSelectedAccountScheduling(scheduling) {
-    const selectedAccounts = accounts.filter((account) => selectedAccountNames.includes(account.name));
-    const eligibleAccounts = selectedAccounts.filter((account) => {
-      const status = accountJobs[account.name]?.status;
-      return status !== "queued" && status !== "running"
-        && !account.busy && !openProfiles[account.name];
-    });
-    if (!eligibleAccounts.length) {
-      setAccountError("Hãy chọn ít nhất một tài khoản không đang đăng nhập/render và không mở profile.");
-      return;
-    }
-    const accountsToUpdate = eligibleAccounts.filter((account) => {
-      const effectivelyScheduled = accountEffectivelyScheduled(account);
-      // Turning scheduling off is an explicit preference change even when a
-      // temporary provider block already renders the switch as off. Enabling
-      // compares against effective state so it can clear a confirmed block.
-      return scheduling
-        ? !effectivelyScheduled && !accountCannotBeManuallyEnabled(account)
-        : Boolean(account.scheduling);
-    });
-    if (!accountsToUpdate.length) {
-      setAccountError("");
-      const blockedCount = scheduling
-        ? eligibleAccounts.filter(accountCannotBeManuallyEnabled).length
-        : 0;
-      setAccountNotice(blockedCount
-        ? "Chưa bật " + blockedCount + " profile vì "
-          + "credit, lượt nội bộ hoặc session đang bị chặn; hệ thống giữ nguyên trạng thái và sẽ tự kiểm tra lại khi phù hợp."
-        : "Các tài khoản đủ điều kiện đã " + (scheduling ? "bật" : "tắt") + " điều phối.");
-      return;
-    }
-    const names = accountsToUpdate.map((account) => account.name);
-    const preview = accountsToUpdate.slice(0, 5).map((account) => account.email || account.name).join(", ") + (names.length > 5 ? "…" : "");
-    const action = scheduling ? "Bật" : "Tắt";
-    const blockedCount = scheduling
-      ? accountsToUpdate.filter((account) => account.cooling || account.rate_limited).length
-      : 0;
-    const manualOverrideNote = blockedCount
-      ? " " + blockedCount + " profile đang rate-limit/risk-control sẽ được gỡ trạng thái; chỉ tiếp tục nếu đã tự tạo video thành công trên các profile đó."
-      : "";
-    if (!window.confirm(action + " điều phối cho " + names.length + " tài khoản (" + preview + ")?" + manualOverrideNote)) return;
 
-    setAccountsBulkScheduling(true);
-    setAccountNotice("");
-    setAccountError("");
-    try {
-      setAccountNotice(scheduling
-        ? "Đang xác minh Dola và bật điều phối cho " + names.length + " profile..."
-        : "Đang tắt điều phối cho " + names.length + " profile...");
-      const results = await settleWithConcurrency(names, scheduling ? 2 : 8, (name) => accountRequest(
-        "/api/accounts/" + encodeURIComponent(name),
-        { method: "PATCH", body: JSON.stringify({ scheduling }) },
-      ));
-      const failedAccounts = results
-        .map((result, index) => result?.status === "rejected" ? accountsToUpdate[index] : null)
-        .filter(Boolean);
-      const updatedCount = names.length - failedAccounts.length;
-      const skippedCount = selectedAccounts.length - accountsToUpdate.length;
-      const automaticBlockCount = scheduling
-        ? eligibleAccounts.filter(accountCannotBeManuallyEnabled).length
-        : 0;
-      setAccountNotice("Đã " + (scheduling ? "bật" : "tắt") + " điều phối cho " + updatedCount + "/" + names.length + " tài khoản." + (skippedCount ? " Bỏ qua " + skippedCount + " tài khoản đang bận, mở profile, bị giới hạn hoặc đã ở trạng thái này." : "") + (automaticBlockCount ? " " + automaticBlockCount + " profile vẫn tạm dừng do credit/lượt nội bộ/session; trạng thái chặn không bị ghi đè." : ""));
-      if (failedAccounts.length) {
-        const failedLabels = failedAccounts.map((account) => account.email || account.name).slice(0, 5);
-        setAccountError(failedAccounts.length + " tài khoản không thể cập nhật" + (failedLabels.length ? ": " + failedLabels.join(", ") : "."));
-      }
-      await loadAccounts();
-    } catch (bulkScheduleError) {
-      setAccountError(bulkScheduleError?.message || "Không thể cập nhật điều phối các tài khoản đã chọn.");
-    } finally {
-      setAccountsBulkScheduling(false);
-    }
-  }
 
-  async function enableSelectedAccountScheduling() {
-    await updateSelectedAccountScheduling(true);
-  }
 
-  async function disableSelectedAccountScheduling() {
-    await updateSelectedAccountScheduling(false);
-  }
 
   async function setAccountMuseEnabled(name, enabled) {
     setAccountsMuseUpdating(true);
@@ -3924,139 +4205,11 @@ export default function StudioShell() {
     });
   }
 
-  function selectUnauthenticatedAccounts() {
-    const names = reloginEligibleAccounts.map((account) => account.name);
-    if (!names.length) {
-      setAccountError("Không có tài khoản chưa đăng nhập nào có thể thao tác.");
-      return;
-    }
-    const savedCount = reloginEligibleAccounts.filter((account) => account.credentials_saved).length;
-    setSelectedAccountNames(names);
-    setAccountError("");
-    setAccountNotice(
-      "Đã chọn " + names.length + " tài khoản chưa đăng nhập. Bấm “Đăng nhập lại đã chọn” để dùng "
-      + (savedCount
-        ? "thông tin đăng nhập đã lưu" + (savedCount < names.length ? " hoặc session Gmail của profile cũ" : "")
-        : "session Gmail của profile cũ")
-      + "."
-    );
-  }
 
-  function selectRiskControlAccounts() {
-    const names = riskControlEligibleAccounts.map((account) => account.name);
-    if (!names.length) {
-      setAccountError("Không có profile nào đang Tạm nghỉ risk-control và có thể Login Dola.");
-      return;
-    }
-    setSelectedAccountNames(names);
-    setAccountError("");
-    setAccountNotice(
-      "Đã chọn " + names.length + " profile Tạm nghỉ risk-control. "
-      + "Bấm “Login Dola” để truy cập dola.com bằng Gmail trong đúng profile."
-    );
-  }
 
-  async function startBulkRelogin() {
-    if (!selectedReloginAccounts.length) {
-      setAccountError("Hãy chọn ít nhất một tài khoản chưa đăng nhập để đăng nhập lại.");
-      return;
-    }
-    const preview = selectedReloginAccounts
-      .slice(0, 5)
-      .map((account) => account.email || account.name)
-      .join(", ") + (selectedReloginAccounts.length > 5 ? "…" : "");
-    const savedCredentialsCount = selectedReloginAccounts.filter((account) => account.credentials_saved).length;
-    const reloginSource = savedCredentialsCount === selectedReloginAccounts.length
-      ? "thông tin đăng nhập đã lưu"
-      : savedCredentialsCount
-        ? "thông tin đăng nhập đã lưu cho một số profile và session Gmail cho profile còn lại"
-        : "session Gmail đang có trong profile";
-    if (!window.confirm(
-      "Đăng nhập lại " + selectedReloginAccounts.length + " tài khoản (" + preview + ") bằng "
-      + reloginSource + "? Gateway sẽ mở tối đa 2 profile cùng lúc."
-    )) return;
 
-    setAccountSubmitting(true);
-    setAccountNotice("");
-    setAccountError("");
-    try {
-      const payload = await accountRequest("/api/accounts/bulk-relogin", {
-        method: "POST",
-        body: JSON.stringify({ names: selectedReloginAccounts.map((account) => account.name) })
-      });
-      const summary = payload.summary || {};
-      const failedNames = (payload.results || [])
-        .filter((item) => item.status === "failed" && item.name)
-        .map((item) => item.name);
-      setSelectedAccountNames(failedNames);
-      if (summary.failed) {
-        const failedLabels = (payload.results || [])
-          .filter((item) => item.status === "failed")
-          .map((item) => item.email || item.name)
-          .filter(Boolean)
-          .slice(0, 5);
-        setAccountError(summary.failed + " tài khoản chưa được xếp" + (failedLabels.length ? ": " + failedLabels.join(", ") : "."));
-      }
-      await loadAccounts();
-    } catch (bulkReloginError) {
-      setAccountError(bulkReloginError?.message || "Không thể xếp đăng nhập lại hàng loạt.");
-    } finally {
-      setAccountSubmitting(false);
-    }
-  }
 
-  async function startBulkSessionRelogin() {
-    if (!selectedSessionReloginAccounts.length) {
-      setAccountError("Hãy chọn ít nhất một profile hết phiên hoặc Tạm nghỉ risk-control để Login Dola.");
-      return;
-    }
-    const preview = selectedSessionReloginAccounts
-      .slice(0, 5)
-      .map((account) => account.email || account.name)
-      .join(", ") + (selectedSessionReloginAccounts.length > 5 ? "…" : "");
-    if (!window.confirm(
-      "Đăng nhập lại " + selectedSessionReloginAccounts.length + " profile (" + preview + ") "
-      + "bằng Gmail đang có trong từng profile? Gateway sẽ mở tối đa 2 profile, truy cập dola.com "
-      + "và không thay profile hay credential đã lưu."
-    )) return;
 
-    setAccountsBulkSessionRelogin(true);
-    setAccountNotice("Đang xếp login Gmail trong " + selectedSessionReloginAccounts.length + " profile...");
-    setAccountError("");
-    try {
-      const payload = await accountRequest("/api/accounts/bulk-relogin", {
-        method: "POST",
-        body: JSON.stringify({
-          names: selectedSessionReloginAccounts.map((account) => account.name),
-          mode: "gmail-session"
-        })
-      });
-      const summary = payload.summary || {};
-      const results = Array.isArray(payload.results) ? payload.results : [];
-      const failedNames = results
-        .filter((item) => item.status === "failed" && item.name)
-        .map((item) => item.name);
-      setSelectedAccountNames(failedNames);
-      setAccountNotice(
-        "Đã xếp login Gmail " + (summary.accepted || 0) + "/" + (summary.total || selectedSessionReloginAccounts.length)
-        + " profile. Gateway có thể xử lý tối đa " + Number(payload.login_concurrency || 2)
-        + " profile cùng lúc và chờ session Dola hợp lệ trong từng profile."
-      );
-      if (summary.failed) {
-        const failedLabels = results
-          .filter((item) => item.status === "failed")
-          .map((item) => item.email || item.name)
-          .filter(Boolean)
-          .slice(0, 5);
-        setAccountError(summary.failed + " tài khoản chưa được xếp" + (failedLabels.length ? ": " + failedLabels.join(", ") : "."));
-      }
-      await loadAccounts();
-    } catch (bulkSessionReloginError) {
-      setAccountError(bulkSessionReloginError?.message || "Không thể xếp login Gmail hàng loạt.");
-    } finally {
-      setAccountsBulkSessionRelogin(false);
-    }
-  }
 
   async function startBulkMuseLogin() {
     if (!selectedMuseLoginAccounts.length) {
@@ -4571,11 +4724,8 @@ export default function StudioShell() {
       promptInputRef.current.value = submittedPrompt;
     }
     setPromptText(submittedPrompt);
-    // Keep the API's existing array shape for compatibility, but always send
-    // exactly one already-normalized, single-line item.
-    const submittedPrompts = [submittedPrompt];
     setSubmitting(true);
-    const shouldCreatePencilSketch = (videoProvider === "dola" || videoProvider === "flow")
+    const shouldCreatePencilSketch = videoProvider === "flow"
       && referenceImageMode === "sketch"
       && combinedReferences.length > 0;
     if (videoProvider === "flow") {
@@ -4632,89 +4782,6 @@ export default function StudioShell() {
       }
       return;
     }
-    if (shouldCreatePencilSketch) {
-      setNotice("Đang chờ MaiVideo xử lý ảnh chì đen trắng (tối đa 24 giờ cho mỗi job; thời gian xếp hàng không tính). Chỉ gửi tạo video khi tất cả ảnh đã xử lý xong. Vui lòng giữ trang mở.");
-    }
-    try {
-      const batchHeaders = mediaHeaders(true);
-      const response = await fetch("/api/batches", {
-        method: "POST",
-        headers: batchHeaders,
-        body: JSON.stringify({
-          prompts: submittedPrompts,
-          references: combinedReferences,
-          referenceImages: combinedReferences,
-          referenceImageNames: combinedReferenceNames,
-          provider: "gateway",
-          model,
-          chatMode,
-          duration,
-          ratio,
-          referenceImageMode,
-          characterColorDescription: referenceImageMode === "sketch" ? colorDescription : "",
-          // Keep the article/API naming available for older integrations.
-          sketchCharacterRefs: shouldCreatePencilSketch,
-          sketch_character_refs: shouldCreatePencilSketch
-        })
-      });
-      const payload = await readJsonResponse(response, "Máy chủ trả về phản hồi không hợp lệ");
-      if (!response.ok) throw new Error(payload.error || "Không thể gửi batch");
-      const submittedReferences = Array.isArray(payload.config?.referenceImages)
-        ? payload.config.referenceImages
-        : Array.isArray(payload.referenceImages)
-          ? payload.referenceImages
-          : combinedReferences;
-      const submittedReferenceNames = Array.isArray(payload.config?.referenceImageNames)
-        ? payload.config.referenceImageNames
-        : Array.isArray(payload.referenceImageNames)
-          ? payload.referenceImageNames
-          : combinedReferenceNames;
-      const now = new Date().toISOString();
-      const incomingJobs = (payload.jobs || []).map((job) => ({
-        ...job,
-        submittedAt: now,
-        batchId: payload.batchId,
-        provider: job.provider || "gateway",
-        model: job.model || model,
-        duration: Number(job.duration || duration),
-        ratio: job.ratio || ratio,
-        referenceImages: submittedReferences,
-        referenceImageNames: submittedReferenceNames,
-        referenceImageMode: payload.config?.referenceImageMode || referenceImageMode,
-        chatMode: payload.config?.chatMode || chatMode,
-        characterColorDescription: payload.config?.characterColorDescription || ""
-      }));
-      setJobs((current) => [...incomingJobs, ...current]);
-      setBatches((current) => [{
-        id: payload.batchId,
-        createdAt: now,
-        total: payload.summary?.total || incomingJobs.length,
-        accepted: payload.summary?.accepted || 0,
-        failed: payload.summary?.failed || 0,
-        provider: "gateway",
-        model,
-        chatMode,
-        duration,
-        ratio,
-        referenceImageMode: payload.config?.referenceImageMode || referenceImageMode,
-        referenceCount: submittedReferences.length,
-        referenceImageNames: submittedReferenceNames
-      }, ...current].slice(0, 20));
-      const accepted = payload.summary?.accepted || 0;
-      setNotice(
-        accepted + "/" + submittedPrompts.length + " prompt đã vào hàng đợi" +
-        (payload.summary?.failed ? " · " + payload.summary.failed + " prompt cần kiểm tra" : "") +
-        (shouldCreatePencilSketch ? " · đã tạo ảnh chì đen trắng cho " + submittedReferences.length + " ảnh tham chiếu" : "") +
-        (shouldCreatePencilSketch && colorDescription ? " · đã thêm mô tả màu nhân vật" : "") +
-        (wasTruncated ? " · phần vượt 12.000 ký tự đã tự động xoá" : "")
-      );
-      promptTruncatedRef.current = false;
-      selectView("queue");
-    } catch (submitError) {
-      setError(submitError?.message || "Không thể gửi batch tới Dola Gateway.");
-    } finally {
-      setSubmitting(false);
-    }
   }
 
   function clearInheritedReferences() {
@@ -4724,109 +4791,8 @@ export default function StudioShell() {
     if (count) setNotice("Đã bỏ " + count + " ảnh tham chiếu kế thừa từ video gốc.");
   }
 
-  async function loadJobIntoComposer(job, mode = "similar") {
-    const sourceId = String(job?.id || "").trim();
-    if (sourceId && loadingComposerJobIds.includes(sourceId)) return;
-    if (sourceId) setLoadingComposerJobIds((current) => current.includes(sourceId) ? current : [...current, sourceId]);
-    setError("");
-    setNotice("");
-    try {
-      const rawPrompt = String(job?.prompt || "");
-      // Remove the generated envelope in either historical field order, never
-      // natural duration wording that belongs to the scene itself.
-      const nextPrompt = getSinglePrompt(rawPrompt.replace(/Không tách thành nhiều video và không yêu cầu xác nhận/gi, ""));
-      const requestedDuration = Number(job?.duration);
-      const nextDuration = SUPPORTED_DURATIONS.includes(requestedDuration) ? requestedDuration : 15;
-      const requestedRatio = String(job?.ratio || "").trim();
-      const nextRatio = SUPPORTED_RATIOS.includes(requestedRatio) ? requestedRatio : "9:16";
-      const requestedChatMode = String(job?.chatMode || job?.timings?.chat_mode_override || "Fast").trim().toLowerCase();
-      const nextChatMode = requestedChatMode === "pro" ? "Pro" : "Fast";
-      const requestedModel = String(job?.model || ENABLED_MODEL).trim();
-      const referenceManifest = getJobReferenceManifest(job);
-      let resolvedManifest = referenceManifest;
-      if (referenceManifest.some(({ url }) => isMaiVideoLibraryReference(url))) {
-        setNotice("Đang xác thực và làm mới ảnh tham chiếu từ thư viện MaiVideo...");
-        let mediaItems;
-        try {
-          mediaItems = await loadMediaImages({ throwOnError: true, applyPendingReferences: false });
-        } catch (refreshError) {
-          throw new Error(
-            "Không thể xác minh ảnh tham chiếu cũ trong thư viện MaiVideo: "
-            + (refreshError?.message || "không tải được danh sách ảnh")
-            + ". Job chưa được nạp để tránh tạo video thiếu ảnh; hãy thử lại hoặc kiểm tra kết nối thư viện."
-          );
-        }
-        const refreshedManifest = referenceManifest.map((reference) => {
-          if (!isMaiVideoLibraryReference(reference.url)) return reference;
-          const item = mediaItems.find((candidate) => mediaItemMatchesReference(candidate, reference));
-          const url = item ? toAbsoluteUrl(getMediaItemReferenceUrl(item)) : "";
-          return {
-            ...reference,
-            url: url || reference.url,
-            name: item ? getMediaItemName(item, mediaOriginalNames) || reference.name : reference.name,
-            unresolved: !item || !url
-          };
-        });
-        const unresolved = refreshedManifest.filter((reference) => reference.unresolved);
-        if (unresolved.length) {
-          const missingNames = unresolved.map(({ name }) => name).filter(Boolean).join(", ");
-          throw new Error(
-            "Không tìm thấy " + unresolved.length + " ảnh tham chiếu cũ còn truy cập được trong thư viện MaiVideo"
-            + (missingNames ? " (" + missingNames + ")" : "")
-            + ". Không tạo video để tránh làm mất ảnh; khôi phục ảnh trong thư viện hoặc chọn lại ảnh thủ công."
-          );
-        }
-        resolvedManifest = refreshedManifest.map(({ unresolved: _unresolved, ...reference }) => reference);
-      }
-      const references = resolvedManifest.map(({ url }) => url);
-      const referenceNames = resolvedManifest.map(({ name }) => name);
-      const hasExistingSketchReferences = isSketchReferenceJob(job) && references.length > 0;
-      const notes = [];
 
-      if (promptCharCount(rawPrompt) > MAX_PROMPT_CHARS) notes.push("prompt đã được cắt về 12.000 ký tự");
-      if (requestedModel && !/2\.5/.test(requestedModel)) notes.push("model cũ đã chuyển sang Seedance 2.5");
-      if (requestedDuration && !SUPPORTED_DURATIONS.includes(requestedDuration)) notes.push("thời lượng cũ đã chuyển sang 15s theo cấu hình hiện tại");
-      if (requestedRatio && !SUPPORTED_RATIOS.includes(requestedRatio)) notes.push("tỷ lệ cũ không có trong Studio nên dùng 9:16");
 
-      if (promptSyncTimerRef.current) window.clearTimeout(promptSyncTimerRef.current);
-      promptSyncTimerRef.current = null;
-      promptTruncatedRef.current = promptCharCount(rawPrompt) > MAX_PROMPT_CHARS;
-      if (promptInputRef.current) promptInputRef.current.value = nextPrompt;
-      setPromptText(nextPrompt);
-      setModel(ENABLED_MODEL);
-      setChatMode(nextChatMode);
-      setDuration(nextDuration);
-      setRatio(nextRatio);
-      // Stored task references already contain the exact images sent to
-      // Seedance. Do not pencil them a second time when creating a similar
-      // video; the user can opt in again explicitly.
-      setReferenceImageMode("none");
-      setCharacterColorDescription("");
-      setSelectedMediaIds([]);
-      pendingReferenceSelectionRef.current = references.map((url, index) => ({
-        url,
-        name: referenceNames[index] || referenceFilenameFromUrl(url, index)
-      }));
-      setInheritedReferenceUrls(references);
-      setInheritedReferenceNames(referenceNames);
-      setReferenceOrder([]);
-      setReferenceDragKey("");
-      setReferenceDragOverKey("");
-      setMediaPanelOpen(false);
-      setJobInfo(null);
-      setError("");
-      const actionLabel = mode === "edit" ? "Đã nạp task để chỉnh sửa" : "Đã nạp task để chỉnh sửa hoặc tạo video tương tự";
-      if (hasExistingSketchReferences) notes.push("đã giữ lại ảnh chì đã tạo và sẽ dùng trực tiếp, không tạo ảnh chì lần nữa");
-      const detail = notes.length ? " (" + notes.join("; ") + ")" : "";
-      setNotice(actionLabel + detail + ". Task cũ không bị thay đổi.");
-      selectView("batch");
-    } catch (loadError) {
-      setError(loadError?.message || "Không thể nạp task vào Studio.");
-      setNotice("");
-    } finally {
-      if (sourceId) setLoadingComposerJobIds((current) => current.filter((id) => id !== sourceId));
-    }
-  }
 
   function showJobInfo(job) {
     const normalizedJob = job?.status === "completed" && job?.videoUrl
@@ -4834,6 +4800,16 @@ export default function StudioShell() {
       : job;
     setJobInfo(normalizedJob);
     setError("");
+    if (normalizedJob?.source === "flow" && normalizedJob?.prompt_truncated && normalizedJob?.id) {
+      void fetchFlowJobDetails(normalizedJob).then((full) => {
+        if (!full || String(full.id) !== String(normalizedJob.id)) return;
+        setJobInfo((current) => (
+          current && String(current.id) === String(normalizedJob.id) && current.source === "flow"
+            ? { ...current, ...full }
+            : current
+        ));
+      });
+    }
   }
 
   async function cancelQueueProviderJob(job) {
@@ -4879,27 +4855,89 @@ export default function StudioShell() {
     }
   }
 
+  async function copyQueueChatUrl(job) {
+    const url = getQueueChatUrl(job);
+    const jobKey = `${job?.source || ""}:${String(job?.id || "")}`;
+    if (!url || !jobKey) return;
+    let copiedOk = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url);
+        copiedOk = true;
+      }
+    } catch {
+      copiedOk = false;
+    }
+    if (!copiedOk && typeof document !== "undefined") {
+      try {
+        const input = document.createElement("textarea");
+        input.value = url;
+        input.setAttribute("readonly", "");
+        input.style.position = "fixed";
+        input.style.opacity = "0";
+        document.body.appendChild(input);
+        input.select();
+        copiedOk = document.execCommand("copy");
+        document.body.removeChild(input);
+      } catch {
+        copiedOk = false;
+      }
+    }
+    if (!copiedOk) {
+      const failMessage = "Không tự động copy được link chat; hãy bôi đen URL để copy thủ công.";
+      if (jobInfo && `${jobInfo.source || ""}:${String(jobInfo.id || "")}` === jobKey) {
+        setQueueChatFeedback({ jobKey, type: "error", message: failMessage });
+      } else {
+        setError(failMessage);
+      }
+      return;
+    }
+    setCopiedQueueChatKey(jobKey);
+    window.setTimeout(() => {
+      setCopiedQueueChatKey((current) => current === jobKey ? "" : current);
+    }, 1800);
+    const successMessage = `Đã copy link chat (${job.account || "profile đã tạo job"}).`;
+    if (jobInfo && `${jobInfo.source || ""}:${String(jobInfo.id || "")}` === jobKey) {
+      setQueueChatFeedback({ jobKey, type: "success", message: successMessage });
+    } else {
+      setError("");
+      setNotice(successMessage);
+    }
+  }
+
   async function openQueueJobChat(job) {
     const provider = String(job?.source || "").trim().toLowerCase();
     const id = String(job?.id || "").trim();
     if (!id || !getQueueChatUrl(job)) return;
     const openingKey = `${provider}:${id}`;
     setQueueChatOpeningKey(openingKey);
+    setQueueChatFeedback((current) => current?.jobKey === openingKey ? null : current);
     setError("");
     setNotice("");
     try {
+      const headers = mediaHeaders();
+      if (accountAdminKey.trim()) headers["X-Gateway-Admin-Key"] = accountAdminKey.trim();
       const response = await fetch(`/api/render-queue/${encodeURIComponent(provider)}/${encodeURIComponent(id)}/open-chat`, {
         method: "POST",
         cache: "no-store",
-        headers: mediaHeaders(),
+        headers,
         signal: AbortSignal.timeout(180000),
       });
       const payload = await readJsonResponse(response, "Không mở được profile và URL chat.");
       if (!response.ok) throw new Error(payload.error || "Không mở được profile và URL chat.");
       const destination = provider === "flow" ? "project Flow" : "chat " + (provider === "muse" ? "Muse" : "Dola");
-      setNotice(`Đã mở ${destination} trong profile ${payload.profile || job.account || "đã tạo job"}.`);
+      const message = `Đã mở ${destination} trong profile ${payload.profile || job.account || "đã tạo job"}.`;
+      setNotice(message);
+      setQueueChatFeedback({ jobKey: openingKey, type: "success", message });
     } catch (openError) {
-      setError(openError?.message || "Không thể mở URL chat trong profile đã tạo job.");
+      const message = openError?.message || "Không thể mở URL chat trong profile đã tạo job.";
+      setError(message);
+      setQueueChatFeedback({ jobKey: openingKey, type: "error", message });
+      if (!jobInfo) {
+        window.setTimeout(() => {
+          document.querySelector(".notice-banner")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }, 0);
+      }
     } finally {
       setQueueChatOpeningKey((current) => current === openingKey ? "" : current);
     }
@@ -4959,285 +4997,13 @@ export default function StudioShell() {
     }
   }
 
-  async function retryJob(job) {
-    const sourceId = String(job?.id || "").trim();
-    if (!sourceId || job?.status !== "failed" || retryingJobIds.includes(sourceId)) return;
 
-    if (isProviderRejectedJob(job)) {
-      setError(providerRejectionGuidance(job));
-      setNotice("");
-      return;
-    }
 
-    const resumeAcceptedConversation = canPollAcceptedConversation(job);
-    if (resumeAcceptedConversation) {
-      setRetryingJobIds((current) => current.includes(sourceId) ? current : [...current, sourceId]);
-      setError("");
-      setNotice("Đang mở lại conversation Dola đã nhận để poll tiếp; prompt không gửi lại...");
-      try {
-        const response = await fetch("/api/jobs/" + encodeURIComponent(sourceId) + "/retry", {
-          method: "POST",
-          cache: "no-store",
-          headers: {
-            ...mediaHeaders(),
-            ...(accountAdminKey.trim() ? { "X-Gateway-Admin-Key": accountAdminKey.trim() } : {})
-          },
-          signal: AbortSignal.timeout(30000)
-        });
-        const payload = await readResponsePayload(response);
-        if (!response.ok) throw new Error(payload.error || payload.detail || "Không thể poll lại conversation Dola.");
 
-        const resumed = payload.job || payload;
-        if (!resumed || String(resumed.id || sourceId) !== sourceId || resumed.status === "failed") {
-          throw new Error(resumed?.error || "Gateway chưa tiếp tục được conversation cũ.");
-        }
-        const now = new Date().toISOString();
-        setJobs((current) => current.map((item) => String(item?.id || "") === sourceId
-          ? {
-              ...item,
-              status: resumed.status || "processing",
-              error: resumed.error || "Gateway đang poll tiếp conversation Dola đã nhận.",
-              failureCode: resumed.failure_code || resumed.failureCode || null,
-              account: resumed.account || item.account,
-              videoUrl: resumed.video_url || resumed.videoUrl || null,
-              submittedAt: now,
-              finishedAt: null,
-              retryCount: Number(item.retryCount || 0) + 1
-            }
-          : item));
-        setSelectedJobIds((current) => current.filter((id) => id !== sourceId));
-        if (queueFilter === "failed") setQueueFilter("all");
-        setNotice("Đã tiếp tục poll conversation Dola đã nhận; prompt không gửi lại.");
-      } catch (pollError) {
-        setError(pollError?.message || "Không thể poll lại conversation Dola.");
-        setNotice("");
-      } finally {
-        setRetryingJobIds((current) => current.filter((id) => id !== sourceId));
-      }
-      return;
-    }
 
-    const retryModel = ENABLED_MODEL;
-    const rawRetryPrompt = String(job.prompt || "").trim();
-    const normalizedRetryPrompt = getSinglePrompt(rawRetryPrompt);
-    const durationValue = Number(job.duration);
-    if (!SUPPORTED_DURATIONS.includes(durationValue)) {
-      setError("Video " + (Number.isFinite(durationValue) ? durationValue + "s" : "này") + " dùng cấu hình cũ của Studio. Hãy đưa nội dung về ô nhập để tạo lại ở 5s, 10s hoặc 15s.");
-      return;
-    }
-    const retryDuration = durationValue;
-    const ratioValue = String(job.ratio || "9:16").trim();
-    const retryRatio = ["9:16", "16:9", "1:1", "4:3", "3:4"].includes(ratioValue)
-      ? ratioValue
-      : "9:16";
-    const retryManifest = getJobReferenceManifest(job);
-    let retryReferences = retryManifest.map((item) => item.url).slice(0, 30);
-    let retryReferenceNames = retryManifest.map((item) => item.name).slice(0, 30);
-    const sketchReferenceJob = isSketchReferenceJob(job);
-    const refreshableLibraryReferences = retryManifest.some(({ url }) => isMaiVideoLibraryReference(url));
-    // Historical prompt envelopes use the batch compatibility path unless a
-    // cached image snapshot must be retried through its original Gateway task.
-    const requiresPromptRebuild = hasNonCanonicalGeneratedVideoEnvelope(rawRetryPrompt);
-    let retryReferenceOverride = null;
-    let retryUsesCachedReferenceSnapshot = false;
 
-    setRetryingJobIds((current) => current.includes(sourceId) ? current : [...current, sourceId]);
-    setError("");
-    setNotice("Đang tạo lại video lỗi...");
-    try {
-      if (refreshableLibraryReferences && retryManifest.length) {
-        const mediaItems = await loadMediaImages({
-          throwOnError: true,
-          applyPendingReferences: false
-        }).catch((loadError) => {
-          if (sourceId.startsWith("local_failed_")) {
-            throw new Error(
-              "Không truy cập được thư viện để khôi phục ảnh cho job cục bộ. "
-              + (loadError?.message || "Hãy thêm lại ảnh rồi tạo lại.")
-            );
-          }
-          retryUsesCachedReferenceSnapshot = true;
-          retryReferenceOverride = { use_cached_reference_snapshot: true };
-          setMediaNotice(
-            "Không tải được thư viện MaiVideo; đang thử dùng snapshot ảnh Gateway đã lưu cho job này."
-          );
-          setNotice("Đang tạo lại video bằng snapshot ảnh Gateway đã lưu...");
-          return null;
-        });
-        if (!retryUsesCachedReferenceSnapshot) {
-          const resolvedReferences = retryManifest.map((reference) => {
-            const item = mediaItems.find((candidate) => mediaItemMatchesReference(candidate, reference));
-            const url = item ? toAbsoluteUrl(getMediaItemReferenceUrl(item)) : "";
-            return { reference, item, url, isLibraryReference: isMaiVideoLibraryReference(reference.url) };
-          });
-          const unresolvedReferences = resolvedReferences.filter(({ item, url, isLibraryReference }) => (
-            (!item || !url) && isLibraryReference
-          ));
-          if (unresolvedReferences.length) {
-            if (sourceId.startsWith("local_failed_")) {
-              throw new Error(
-                "Job cục bộ không có snapshot ảnh trong Gateway để khôi phục. "
-                + "Hãy thêm lại ảnh vào thư viện hoặc chọn ảnh thay thế trước khi tạo lại."
-              );
-            }
-            // Keep the exact original manifest so the Gateway can reuse its
-            // durable local snapshot. Mixing refreshed and stale URLs changes
-            // the manifest digest and would make that snapshot unusable.
-            retryUsesCachedReferenceSnapshot = true;
-            retryReferenceOverride = { use_cached_reference_snapshot: true };
-            const missingNames = unresolvedReferences
-              .map(({ reference }) => reference.name)
-              .filter(Boolean)
-              .join(", ");
-            setMediaNotice(
-              "Một số ảnh đã bị xoá khỏi thư viện" + (missingNames ? ": " + missingNames : "")
-              + ". Đang thử dùng snapshot Gateway đã lưu cho job này."
-            );
-            setNotice("Đang tạo lại video bằng snapshot ảnh Gateway đã lưu...");
-          } else {
-            retryReferences = resolvedReferences.map(({ reference, item, url }) => item && url ? url : reference.url).slice(0, 30);
-            retryReferenceNames = resolvedReferences
-              .map(({ item, reference }) => getMediaItemName(item, mediaOriginalNames) || reference.name)
-              .slice(0, 30);
-            retryReferenceOverride = {
-              reference_images: retryReferences,
-              reference_image_names: retryReferenceNames
-            };
-            const matchedIds = resolvedReferences
-              .filter(({ item, url }) => item && url)
-              .map(({ item }) => getMediaItemId(item))
-              .filter(Boolean);
-            setSelectedMediaIds(matchedIds);
-            setInheritedReferenceUrls([]);
-            setInheritedReferenceNames([]);
-            setReferenceOrder(matchedIds.map((id) => "media:" + id));
-            if (matchedIds.length) {
-              setMediaNotice(
-                "Đã cập nhật " + matchedIds.length +
-                (sketchReferenceJob ? " ảnh nguồn của ảnh chì theo title để retry." : " ảnh tham chiếu theo title để retry.")
-              );
-              setNotice(
-                "Đang tạo lại video lỗi bằng " + matchedIds.length +
-                (sketchReferenceJob ? " ảnh nguồn đã đối chiếu theo title..." : " ảnh tham chiếu theo title...")
-              );
-            }
-          }
-        }
-      }
-      const fallbackBody = {
-        prompts: [normalizedRetryPrompt],
-        references: retryReferences,
-        referenceImages: retryReferences,
-        referenceImageNames: retryReferenceNames,
-        provider: "gateway",
-        model: retryModel,
-        chatMode: job.chatMode || job.timings?.chat_mode_override || "Fast",
-        duration: retryDuration,
-        ratio: retryRatio,
-        // The retry manifest already contains the exact images that were sent
-        // on the failed attempt. In particular, a sketch-mode task already
-        // contains the generated pencil images; do not generate another set.
-        referenceImageMode: "none",
-        retryOf: sourceId,
-        retryCount: Number(job.retryCount || 0) + 1
-      };
-      let response;
-      let payload;
 
-      // Prefer the Gateway's native retry endpoint. It requeues the same
-      // logical task server-side, including its reference URLs, so a refreshed
-      // page cannot retry with stale or incomplete browser state. The current
-      // Gateway also normalizes historical prompts; retain the batch fallback
-      // only for older Gateway versions that do not expose the retry route.
-      if ((!requiresPromptRebuild || retryUsesCachedReferenceSnapshot) && !sourceId.startsWith("local_failed_")) {
-        response = await fetch("/api/jobs/" + encodeURIComponent(sourceId) + "/retry", {
-          method: "POST",
-          cache: "no-store",
-          headers: {
-            ...mediaHeaders(),
-            ...(retryReferenceOverride ? { "Content-Type": "application/json" } : {}),
-            ...(accountAdminKey.trim() ? { "X-Gateway-Admin-Key": accountAdminKey.trim() } : {})
-          },
-          ...(retryReferenceOverride ? { body: JSON.stringify(retryReferenceOverride) } : {}),
-          signal: AbortSignal.timeout(30000)
-        });
-        payload = await readResponsePayload(response);
-      }
-      if (!response || response.status === 404) {
-        if (retryUsesCachedReferenceSnapshot) {
-          throw new Error(
-            "Gateway chưa hỗ trợ khôi phục snapshot ảnh của job này. "
-            + "Hãy cập nhật Gateway trước khi retry để tránh tạo job thiếu ảnh."
-          );
-        }
-        response = await fetch("/api/batches", {
-          method: "POST",
-          headers: mediaHeaders(true),
-          cache: "no-store",
-          body: JSON.stringify(fallbackBody)
-        });
-        payload = await readResponsePayload(response);
-      }
-      if (!response.ok) {
-        throw new Error(payload.error || payload.detail || "Không thể tạo lại video");
-      }
 
-      const recreated = payload.job || (Array.isArray(payload.jobs) ? payload.jobs[0] : payload);
-      if (!recreated || recreated.status === "failed" || String(recreated.id || "").startsWith("local_failed_")) {
-        throw new Error(recreated?.error || "Gateway chưa nhận được tác vụ tạo lại");
-      }
-      const now = new Date().toISOString();
-      const recreatedId = String(recreated.id || "").trim();
-      const nextRetryCount = Math.max(
-        Number(job.retryCount || 0) + 1,
-        Number(recreated.retry_count || recreated.retryCount || 0) || 0
-      );
-      const recreatedRetryOf = recreated.retry_of || recreated.retryOf || null;
-      const nextJob = {
-        ...recreated,
-        id: recreatedId,
-        status: recreated.status || "queued",
-        submittedAt: now,
-        batchId: payload.batchId || recreated.batchId || "retry_" + Date.now(),
-        provider: recreated.provider || "gateway",
-        model: recreated.model || retryModel,
-        chatMode: recreated.chatMode || recreated.chat_mode || job.chatMode || job.timings?.chat_mode_override || "Fast",
-        duration: Number(recreated.duration || retryDuration),
-        ratio: recreated.ratio || retryRatio,
-        referenceImageMode: recreated.reference_image_mode || recreated.referenceImageMode || (job.referenceImageMode === "sketch" ? "sketch" : "none"),
-        videoUrl: recreated.video_url || recreated.videoUrl || null,
-        error: recreated.error || null,
-        failureCode: recreated.failure_code || recreated.failureCode || null,
-        referenceImages: retryReferences,
-        referenceImageNames: Array.isArray(recreated.reference_image_names)
-          ? recreated.reference_image_names
-          : Array.isArray(recreated.referenceImageNames)
-            ? recreated.referenceImageNames
-            : retryReferenceNames,
-        retryOf: recreatedRetryOf || (recreatedId !== sourceId ? sourceId : job.retryOf || null),
-        retryCount: nextRetryCount
-      };
-      if (!nextJob.id) throw new Error("Gateway chưa trả về mã tác vụ mới");
-      setJobs((current) => {
-        const sourceIndex = current.findIndex((item) => String(item?.id || "") === sourceId);
-        const next = sourceIndex >= 0
-          ? current.map((item, index) => index === sourceIndex ? { ...item, ...nextJob } : item)
-          : [nextJob, ...current];
-        return hideSupersededJobs(next);
-      });
-      setSelectedJobIds((current) => current.filter((id) => id !== sourceId));
-      if (queueFilter === "failed") setQueueFilter("all");
-      const retryPlacement = recreatedId === sourceId
-        ? "trên chính job lỗi"
-        : "bằng một task retry mới và đã ẩn task lỗi cũ";
-      setNotice("Đã đưa lại video " + nextJob.duration + "s vào hàng đợi " + retryPlacement + ". Gateway sẽ tạo conversation mới cho lần thử này.");
-    } catch (retryError) {
-      setError(retryError?.message || "Không thể tạo lại video.");
-      setNotice("");
-    } finally {
-      setRetryingJobIds((current) => current.filter((id) => id !== sourceId));
-    }
-  }
 
   function toggleQueueJobSelection(job, checked) {
     if (!isQueueJobBulkSelectable(job)) return;
@@ -5275,9 +5041,61 @@ export default function StudioShell() {
     toggleQueueJobsSelection(visibleSelectableQueueJobs, checked);
   }
 
+  async function toggleQueueBulkGroup(mode) {
+    if (jobsBulkDeleting || jobsCancelling || queueSelectingAll || queueLoadingMore) return;
+    const pickModeJobs = (selectableList) => {
+      if (mode === "failed") return selectableList.filter((job) => job.status === "failed");
+      if (mode === "cancelled") return selectableList.filter((job) => job.status === "cancelled");
+      if (mode === "completed") return selectableList.filter((job) => job.status === "completed" && job.videoUrl);
+      return selectableList;
+    };
+    if (!hasMoreFromServer) {
+      const localTargets = pickModeJobs(filteredSelectableQueueJobs);
+      if (!localTargets.length) return;
+      const allSelected = localTargets.every((job) => selectedQueueKeys.has(queueJobSelectionKey(job)));
+      toggleQueueJobsSelection(localTargets, !allSelected);
+      return;
+    }
+    setQueueSelectingAll(true);
+    setError("");
+    setNotice("Đang tải toàn bộ danh sách job từ lịch sử để chọn...");
+    try {
+      const { museJobs, flowJobs } = await loadAllRemainingQueueJobs();
+      const fullScoped = buildScopedQueueJobs({
+        visibleJobs,
+        museJobs,
+        flowJobs,
+        ownerEmailById,
+        queueCurrentOwnerId,
+        queueOwnerFilter,
+        queueScope,
+      });
+      const fullFiltered = filterScopedQueueJobs(fullScoped, {
+        queueSource,
+        queueDateStart,
+        queueDateEnd,
+        queueSearch,
+        queueFilter,
+      });
+      const targets = pickModeJobs(fullFiltered.filter(isQueueJobBulkSelectable));
+      if (!targets.length) {
+        setNotice("Không tìm thấy job phù hợp để chọn.");
+        return;
+      }
+      toggleQueueJobsSelection(targets, true);
+      setNotice("Đã tải toàn bộ và chọn " + targets.length.toLocaleString("vi-VN") + " job.");
+    } catch (selectError) {
+      const message = selectError?.message || "Không tải được toàn bộ danh sách job để chọn.";
+      setQueueSyncError(message);
+      setError(message);
+      setNotice("");
+    } finally {
+      setQueueSelectingAll(false);
+    }
+  }
+
   function toggleAllFilteredJobs() {
-    if (!filteredSelectableQueueJobs.length || jobsBulkDeleting || jobsCancelling) return;
-    toggleQueueJobsSelection(filteredSelectableQueueJobs, !allFilteredSelectableQueueJobsSelected);
+    void toggleQueueBulkGroup("all");
   }
 
   function applyQueueMonthRange(monthOffset) {
@@ -5286,22 +5104,16 @@ export default function StudioShell() {
     setQueueDateEnd(range.end);
   }
 
-  function toggleQueueJobGroup(groupJobs) {
-    if (!groupJobs.length || jobsBulkDeleting || jobsCancelling) return;
-    const allSelected = groupJobs.every((job) => selectedQueueKeys.has(queueJobSelectionKey(job)));
-    toggleQueueJobsSelection(groupJobs, !allSelected);
-  }
-
   function toggleAllFailedJobs() {
-    toggleQueueJobGroup(failedQueueJobs);
+    void toggleQueueBulkGroup("failed");
   }
 
   function toggleAllCompletedJobs() {
-    toggleQueueJobGroup(completedQueueJobs);
+    void toggleQueueBulkGroup("completed");
   }
 
   function toggleAllCancelledJobs() {
-    toggleQueueJobGroup(cancelledQueueJobs);
+    void toggleQueueBulkGroup("cancelled");
   }
 
   function clearQueueSelection() {
@@ -5493,8 +5305,12 @@ export default function StudioShell() {
         setJobs((current) => current.filter((job) => !deleted.dola.has(String(job.id))));
         setSelectedJobIds((current) => current.filter((id) => !deleted.dola.has(id)));
       }
-      if (deleted.muse.size) setMuseQueueJobs((current) => current.filter((job) => !deleted.muse.has(String(job.id))));
-      if (deleted.flow.size) setFlowVideoJobs((current) => current.filter((job) => !deleted.flow.has(String(job.id))));
+      if (deleted.muse.size) {
+        setMuseQueueJobs((current) => current.filter((job) => !deleted.muse.has(String(job.id))));
+      }
+      if (deleted.flow.size) {
+        setFlowVideoJobs((current) => current.filter((job) => !deleted.flow.has(String(job.id))));
+      }
       setSelectedQueueJobKeys((current) => current.filter((key) => !deletedQueueKeys.has(key)));
 
       if (deletedCount) {
@@ -5503,7 +5319,22 @@ export default function StudioShell() {
       } else {
         setNotice("");
       }
-      if (issues.length) setError(issues.slice(0, 5).join(" · "));
+      if (deleted.muse.size && typeof refreshMuseQueue === "function") {
+        void refreshMuseQueue({ force: true });
+      }
+      if (deleted.flow.size && typeof loadFlowVideoJobs === "function") {
+        void loadFlowVideoJobs(true);
+      }
+      if (issues.length) {
+        const issueCounts = new Map();
+        for (const msg of issues) {
+          issueCounts.set(msg, (issueCounts.get(msg) || 0) + 1);
+        }
+        const summarized = Array.from(issueCounts.entries())
+          .slice(0, 5)
+          .map(([msg, count]) => (count > 1 ? `${msg} (×${count})` : msg));
+        setError(summarized.join(" · "));
+      }
       else if (!deletedCount) setError("Không có video nào được xoá.");
     } catch (deleteError) {
       setError(deleteError?.message || "Không thể xoá các video đã chọn.");
@@ -5608,18 +5439,7 @@ export default function StudioShell() {
   }
 
   function renderSidebar() {
-    const currentUserKey = (maivideoUserId || maivideoUserEmail).trim().toLowerCase();
-    const usageData = maivideoUsage.userKey === currentUserKey ? maivideoUsage.data : null;
-    const creditValue = (value) => maivideoUsage.loading && !usageData
-      ? "…"
-      : maivideoUsage.error && !usageData
-        ? "Lỗi"
-        : value;
-    const creditCaption = maivideoUsage.loading && !usageData
-      ? "Đang tải số dư…"
-      : maivideoUsage.error
-        ? "Chưa cập nhật · " + (maivideoSession.user?.email || "MaiVideo")
-        : maivideoSession.user?.email || "Theo tài khoản đang đăng nhập";
+    const accountLabel = maivideoSession.user?.email || "Chưa đăng nhập";
 
     return (
       <aside className={"sidebar" + (mobileNavOpen ? " sidebar-open" : "")}>
@@ -5627,7 +5447,7 @@ export default function StudioShell() {
           <div className="brand-mark"><Sparkles size={18} strokeWidth={2.5} /></div>
           <div>
             <div className="brand-name">Dola Studio</div>
-            <div className="brand-subtitle">Seedance workspace</div>
+            <div className="brand-subtitle">Muse · Flow</div>
           </div>
           <button className="sidebar-close" onClick={() => setMobileNavOpen(false)} aria-label="Đóng menu">
             <X size={18} />
@@ -5661,26 +5481,9 @@ export default function StudioShell() {
         </nav>
 
         <div className="sidebar-spacer" />
-        <section className="sidebar-credit-card" aria-label="Số dư credit MaiVideo">
-          <div className="sidebar-credit-heading">
-            <strong>Credit MaiVideo</strong>
-            <button
-              type="button"
-              className="sidebar-credit-refresh"
-              onClick={() => void loadMaiVideoUsage()}
-              disabled={maivideoUsage.loading}
-              aria-label="Làm mới số dư credit MaiVideo"
-              title={maivideoUsage.error || "Làm mới số dư"}
-            >
-              <RefreshCw size={12} className={maivideoUsage.loading ? "spin" : ""} />
-            </button>
-          </div>
-          <div className="sidebar-credit-values">
-            <div><span><ImagePlus size={12} /> Ảnh</span><strong>{creditValue(maiVideoImageCreditLabel(usageData))}</strong></div>
-            <div><span><Video size={12} /> Video</span><strong>{creditValue(maiVideoSeedanceCreditLabel(usageData))}</strong></div>
-          </div>
+        <section className="sidebar-credit-card" aria-label="Tài khoản đang đăng nhập">
           <div className="sidebar-credit-account">
-            <small title={maivideoUsage.error || maivideoSession.user?.email || undefined}>{creditCaption}</small>
+            <small title={maivideoSession.user?.email || undefined}>{accountLabel}</small>
             {maivideoSession.authenticated ? (
               <button
                 type="button"
@@ -5694,7 +5497,6 @@ export default function StudioShell() {
               </button>
             ) : null}
           </div>
-          <a className="sidebar-credit-buy" href="https://maivideo.top/member?tab=account" target="_blank" rel="noopener noreferrer">Mua credit <ArrowUpRight size={11} /></a>
         </section>
       </aside>
     );
@@ -5867,7 +5669,6 @@ export default function StudioShell() {
               <span className="option-label">Luồng tạo video</span>
               <div className="video-provider-picker-options">
                 {[
-                  ["dola", "Seedance 2.5"],
                   ["flow", "Google Flow"],
                   ["muse", "Muse.ai"]
                 ].map(([provider, label]) => {
@@ -6219,22 +6020,13 @@ export default function StudioShell() {
           {renderVideoProviderPicker()}
           <div className="option-group">
             <label className="option-label">Model</label>
-            {videoProvider === "flow" ? (
               <div className="provider-option provider-selected provider-static" role="status" aria-label="Model Omni 1.2 Flash">
                 <span className="provider-radio"><span /></span>
                 <span className="provider-copy"><strong>Omni 1.2 Flash</strong></span>
               </div>
-            ) : (
-              <div className="model-options">
-                <button type="button" className={"model-option" + (model === ENABLED_MODEL ? " model-selected" : "")} onClick={() => setModel(ENABLED_MODEL)} aria-pressed={model === ENABLED_MODEL} data-model={ENABLED_MODEL}>
-                  <span className="model-radio"><span /></span><span className="model-copy"><strong>Seedance 2.5</strong><small>Chọn Chat Fast hoặc Pro bên dưới · mặc định Pro</small></span>
-                </button>
-              </div>
-            )}
           </div>
           <div className="option-group">
             <label className="option-label">Thời lượng</label>
-            {videoProvider === "flow" ? (
               <>
                 <div className="flow-duration-picker">
                   <input
@@ -6253,37 +6045,7 @@ export default function StudioShell() {
                 </div>
                 <div className="flow-duration-scale" aria-hidden="true"><span>5s</span><span>15s</span></div>
               </>
-            ) : (
-              <div className="segmented-control">
-                {SUPPORTED_DURATIONS.map((value) => (
-                  <button type="button" key={value} className={duration === value ? "segment-selected" : ""} onClick={() => setDuration(value)} aria-pressed={duration === value} data-duration={value}>{value}s</button>
-                ))}
-              </div>
-            )}
           </div>
-          {videoProvider === "dola" ? (
-            <div className="option-group video-mode-group">
-              <label className="option-label">Chế độ tạo video</label>
-              <div className="video-chat-mode-control" role="group" aria-label="Chế độ tạo video Seedance">
-                {["Fast", "Pro"].map((mode) => (
-                  <button
-                    type="button"
-                    key={mode}
-                    className={chatMode === mode ? "segment-selected" : ""}
-                    onClick={() => setChatMode(mode)}
-                    aria-pressed={chatMode === mode}
-                    data-chat-mode={mode.toLowerCase()}
-                  >
-                    {mode}
-                    {mode === "Pro" ? <span className="recommended-dot" /> : null}
-                  </button>
-                ))}
-              </div>
-              {chatMode === "Fast" ? (
-                <div className="inline-note video-mode-note">Dùng Fast trực tiếp; nếu Dola báo hết credit, job sẽ thử Pro một lần.</div>
-              ) : null}
-            </div>
-          ) : null}
           <div className="option-group">
             <label className="option-label">Tỷ lệ khung hình</label>
             <div className={"ratio-options video-ratio-options" + (videoProvider === "flow" ? " video-ratio-options-flow" : "")}>
@@ -6354,9 +6116,7 @@ export default function StudioShell() {
                 disabled={referenceImageMode !== "sketch"}
                 maxLength={800}
               />
-              <small>{videoProvider === "flow"
-                ? "Flow dùng ảnh chì làm guide và giữ màu nhân vật theo mô tả này."
-                : "Ảnh chì chỉ làm guide hình dáng; mô tả này giúp Seedance tô lại màu trong video."}</small>
+              <small>Flow dùng ảnh chì làm hướng dẫn và giữ màu nhân vật theo mô tả này.</small>
             </label>
             <div className="inline-note reference-mode-note">
               <WandSparkles size={13} />
@@ -6378,7 +6138,6 @@ export default function StudioShell() {
               {submitting ? "Đang gửi..." : "Gửi vào hàng đợi"}
               {!submitting ? <ArrowUpRight size={16} /> : null}
             </button>
-            {videoProvider !== "flow" ? <div className="inline-note submit-credit-note">Note: Tốn 1 credit cho mỗi lần tạo thành công</div> : null}
           </div>
         </div>
       </form>
@@ -6444,6 +6203,9 @@ export default function StudioShell() {
     const isFlowJob = jobInfo.source === "flow";
     const isMuseJob = jobInfo.source === "muse";
     const providerLabel = isFlowJob ? "Google Flow" : isMuseJob ? "Muse.ai" : jobInfo.provider || "Dola Gateway";
+    const modalChatUrl = getQueueChatUrl(jobInfo);
+    const modalJobKey = `${jobInfo.source || ""}:${String(jobInfo.id || "")}`;
+    const modalChatFeedback = queueChatFeedback?.jobKey === modalJobKey ? queueChatFeedback : null;
     const references = getJobReferenceUrls(jobInfo);
     const referencePreviewUrls = references.map((reference) => toAbsoluteUrl(reference)).filter(Boolean);
     const outputVideoUrl = getJobVideoPreviewUrl(jobInfo.videoUrl);
@@ -6533,27 +6295,31 @@ export default function StudioShell() {
               <div><span>Số lần tạo lại</span><strong>{isFlowJob && jobInfo.retryCount == null ? "—" : Number(jobInfo.retryCount || 0)}</strong></div>
             </div>
 
-            {isFlowJob && jobInfo.project_url ? (
-              <div className="job-info-block">
-                <button type="button" className="job-info-output-link queue-chat-open-link" onClick={() => void openQueueJobChat(jobInfo)} disabled={queueChatOpeningKey === `flow:${String(jobInfo.id || "")}`}>
-                  {queueChatOpeningKey === `flow:${String(jobInfo.id || "")}` ? <LoaderCircle size={13} className="spin" /> : <ExternalLink size={13} />} Mở project Google Flow trong profile
-                </button>
-              </div>
-            ) : null}
-            {isMuseJob && getQueueChatUrl(jobInfo) ? (
-              <div className="job-info-block">
-                <button type="button" className="job-info-output-link queue-chat-open-link" onClick={() => void openQueueJobChat(jobInfo)} disabled={queueChatOpeningKey === `muse:${String(jobInfo.id || "")}`}>
-                  {queueChatOpeningKey === `muse:${String(jobInfo.id || "")}` ? <LoaderCircle size={13} className="spin" /> : <Link2 size={13} />} Mở chat Muse trong profile
-                </button>
-              </div>
-            ) : null}
-            {jobInfo.source === "dola" && getQueueChatUrl(jobInfo) ? (
-              <div className="job-info-block">
-                <button type="button" className="job-info-output-link queue-chat-open-link" onClick={() => void openQueueJobChat(jobInfo)} disabled={queueChatOpeningKey === `dola:${String(jobInfo.id || "")}`}>
-                  {queueChatOpeningKey === `dola:${String(jobInfo.id || "")}` ? <LoaderCircle size={13} className="spin" /> : <Link2 size={13} />} Mở chat Dola trong profile
-                </button>
-              </div>
-            ) : null}
+            <div className="job-info-block">
+              <div className="panel-kicker">{isFlowJob ? "LINK DỰ ÁN GOOGLE FLOW ĐÚNG PROFILE" : "LINK CHAT ĐÚNG PROFILE"}</div>
+              {modalChatUrl ? (
+                <>
+                  <code className="job-info-code job-info-chat-url">{modalChatUrl}</code>
+                  <div className="job-info-chat-actions">
+                    <button type="button" className="job-info-output-link queue-chat-open-link" onClick={() => void openQueueJobChat(jobInfo)} disabled={queueChatOpeningKey === modalJobKey}>
+                      {queueChatOpeningKey === modalJobKey ? <LoaderCircle size={13} className="spin" /> : isFlowJob ? <ExternalLink size={13} /> : <Link2 size={13} />} Mở {isFlowJob ? "project Google Flow" : isMuseJob ? "chat Muse" : "chat Dola"} trong profile {jobInfo.account || "đã tạo job"}
+                    </button>
+                    <button type="button" className="mini-action" onClick={() => void copyQueueChatUrl(jobInfo)}>
+                      {copiedQueueChatKey === modalJobKey ? <Check size={13} /> : <Copy size={13} />} {copiedQueueChatKey === modalJobKey ? "Đã copy link" : "Copy link"}
+                    </button>
+                  </div>
+                  {modalChatFeedback ? (
+                    modalChatFeedback.type === "error" ? (
+                      <div className="job-info-error"><CircleAlert size={14} /><span>{modalChatFeedback.message}</span></div>
+                    ) : (
+                      <div className="job-info-notice"><CheckCircle2 size={14} /><span>{modalChatFeedback.message}</span></div>
+                    )
+                  ) : null}
+                </>
+              ) : (
+                <span className="job-info-muted">Job chưa lưu URL chat/project.</span>
+              )}
+            </div>
 
             {isMuseJob && jobInfo.detailsLoading ? (
               <div className="job-info-block job-info-loading"><LoaderCircle size={15} className="spin" /><span>Đang tải cấu hình và ảnh tham chiếu của job Muse…</span></div>
@@ -6677,18 +6443,16 @@ export default function StudioShell() {
                 <PowerOff size={14} /> {jobsCancelling ? "Đang dừng..." : "Dừng tạo"}
               </button>
             ) : null}
-            <button type="button" className="button button-primary" onClick={() => {
+            {(isMuseJob || isFlowJob) && <button type="button" className="button button-primary" onClick={() => {
               if (isMuseJob) {
                 setJobInfo(null);
                 openMuseQueueAction(jobInfo, "similar");
               } else if (isFlowJob) {
                 loadFlowJobIntoComposer(jobInfo);
-              } else {
-                loadJobIntoComposer(jobInfo, "similar");
               }
             }} disabled={loadingInComposer || (isMuseJob && jobInfo.detailsLoading)} title={isFlowJob ? "Nạp prompt và cấu hình Flow vào Studio để chỉnh sửa hoặc tạo video tương tự" : isMuseJob ? "Nạp prompt, cấu hình và ảnh tham chiếu Muse vào Studio" : "Nạp prompt, cấu hình và ảnh tham chiếu vào Studio để chỉnh sửa hoặc tạo video tương tự"}>
               <Zap size={14} /> {jobInfo.detailsLoading && isMuseJob ? "Đang tải chi tiết..." : loadingInComposer ? "Đang kiểm tra ảnh..." : "Tạo tương tự"}
-            </button>
+            </button>}
           </div>
         </section>
       </div>,
@@ -6697,11 +6461,6 @@ export default function StudioShell() {
   }
 
   function renderJobActions(job) {
-    const jobId = String(job?.id || "");
-    const retrying = retryingJobIds.includes(jobId);
-    const loadingInComposer = loadingComposerJobIds.includes(jobId);
-    const providerRejected = isProviderRejectedJob(job);
-    const pollAcceptedConversation = canPollAcceptedConversation(job);
     return (
       <div className="row-actions">
         {isActiveJobStatus(job.status) ? (
@@ -6709,25 +6468,16 @@ export default function StudioShell() {
             <PowerOff size={13} /> {jobsCancelling ? "Đang dừng" : "Dừng tạo"}
           </button>
         ) : null}
-        {job.status === "failed" ? (
-        <button type="button" className="row-link row-retry" onClick={() => providerRejected ? loadJobIntoComposer(job, "edit") : retryJob(job)} disabled={retrying || loadingInComposer} aria-label={providerRejected ? "Sửa và thử lại" : pollAcceptedConversation ? retrying ? "Đang poll lại" : "Poll lại conversation" : retrying ? "Đang tạo lại" : "Tạo lại"} title={providerRejected ? "Mở lại để sửa prompt hoặc thay/bỏ ảnh tham chiếu" : pollAcceptedConversation ? "Tiếp tục poll conversation Dola đã nhận; không gửi lại prompt" : "Đưa chính job lỗi trở lại hàng đợi"}>
-            {providerRejected ? <Settings2 size={13} /> : <RotateCcw size={13} className={retrying ? "spin" : ""} />}{providerRejected ? loadingInComposer ? "Đang nạp..." : "Sửa & thử lại" : pollAcceptedConversation ? retrying ? "Đang poll..." : "Poll lại" : null}
-        </button>
-        ) : null}
         {job.videoUrl && job.status === "completed" ? (
           <>
             <a className="row-link" href={job.videoUrl} target="_blank" rel="noreferrer" title="Mở video kết quả"><ExternalLink size={13} /> Mở</a>
             <button type="button" className="icon-button-small" onClick={() => downloadFile(job.videoUrl, job.id + ".mp4")} aria-label="Tải video" title="Tải video"><Download size={15} /></button>
           </>
         ) : null}
-        {renderQueueChatAction(job, "Dola", openQueueJobChat, queueChatOpeningKey)}
-        <button type="button" className="row-link row-similar" onClick={() => loadJobIntoComposer(job, "similar")} disabled={loadingInComposer} title="Nạp prompt, cấu hình và ảnh tham chiếu vào Studio để chỉnh sửa hoặc tạo video tương tự">
-          <Zap size={13} /> {loadingInComposer ? "Đang kiểm tra..." : "Tương tự"}
-        </button>
         <button type="button" className="icon-button-small" onClick={() => showJobInfo(job)} aria-label="Xem thông tin tạo video" title="Xem thông tin tạo video">
           <Info size={15} />
         </button>
-        <button type="button" className="icon-button-small row-delete" onClick={() => deleteSelectedJobs([job.id])} disabled={jobsBulkDeleting || jobsCancelling} aria-label={"Xoá job " + jobId} title="Xoá job khỏi hàng đợi">
+        <button type="button" className="icon-button-small row-delete" onClick={() => deleteSelectedJobs([job.id])} disabled={jobsBulkDeleting || jobsCancelling} aria-label={"Xoá job " + job.id} title="Xoá job khỏi hàng đợi">
           <Trash2 size={15} />
         </button>
       </div>
@@ -6798,6 +6548,12 @@ export default function StudioShell() {
         ? "video của tất cả user"
         : allQueueOwners.find((owner) => owner.ownerId === queueOwnerFilter)?.label || "user đã chọn";
     const selectedDownloadCount = selectedQueueJobs.filter((job) => job.status === "completed" && job.videoUrl).length;
+    const activeFilterTotal = queueFilter === "all"
+      ? Number(counts.total || 0)
+      : queueFilter === "processing"
+        ? Number(counts.active || 0)
+        : Number(counts[queueFilter] || 0);
+    const hasActiveQueueFilters = hasQueueDateFilter || Boolean(queueSearch.trim()) || queueFilter !== "all" || queueSource !== "all";
     return (
       <section className="queue-section">
         <div className="section-toolbar">
@@ -6813,7 +6569,7 @@ export default function StudioShell() {
               {[ ["all", "Tất cả"], ["processing", "Đang chạy"], ["completed", "Hoàn tất"], ["cancelled", "Đã huỷ"], ["failed", "Lỗi"] ].map(([value, label]) => <button key={value} className={queueFilter === value ? "filter-active" : ""} onClick={() => setQueueFilter(value)}>{label}{value === "all" ? <span>{counts.total}</span> : value === "processing" ? <span>{counts.active}</span> : value === "completed" ? <span>{counts.completed}</span> : value === "cancelled" ? <span>{counts.cancelled}</span> : <span>{counts.failed}</span>}</button>)}
             </div>
             <div className="queue-filter-controls">
-              <label className="queue-source-filter"><Video size={14} /><span>Luồng</span><select value={queueSource} onChange={(event) => setQueueSource(event.target.value)} aria-label="Lọc hàng đợi theo luồng"><option value="all">Tất cả</option><option value="dola">Seedance 2.5</option><option value="flow">Google Flow</option><option value="muse">Muse.ai</option></select></label>
+              <label className="queue-source-filter"><Video size={14} /><span>Luồng</span><select value={queueSource} onChange={(event) => setQueueSource(event.target.value)} aria-label="Lọc hàng đợi theo luồng"><option value="all">Tất cả</option><option value="dola">Lịch sử Seedance</option><option value="flow">Google Flow</option><option value="muse">Muse.ai</option></select></label>
               {queueScope === "admin" ? <label className="queue-owner-filter"><UsersRound size={14} /><span>User</span><select value={queueOwnerFilter} onChange={(event) => { setQueueLoadedOwnerSelection(""); setQueueSyncError(""); setQueueOwnerFilter(event.target.value); setQueuePage(1); setSelectedJobIds([]); }} aria-label="Lọc video theo user tạo"><option value="me">{currentOwnerLabel}</option><option value="all">Tất cả user</option>{allQueueOwners.filter((owner) => owner.ownerId !== queueCurrentOwnerId).map((owner) => <option key={owner.ownerId} value={owner.ownerId}>{owner.label}</option>)}</select></label> : null}
               <div className="queue-search"><Search size={15} /><input value={queueSearch} onChange={(event) => setQueueSearch(event.target.value)} placeholder="Tìm theo prompt hoặc mã..." /></div>
               <label className="queue-date-filter"><CalendarDays size={14} /><span>Từ</span><input type="date" value={queueDateStart} max={queueDateEnd || undefined} onChange={(event) => setQueueDateStart(event.target.value)} aria-label="Ngày bắt đầu lọc job" /></label>
@@ -6823,21 +6579,25 @@ export default function StudioShell() {
             </div>
           </div>
         </div>
-        <div className="queue-scope-note">Thống kê và chọn hàng loạt theo bộ lọc hiện tại · Seedance toàn bộ; Muse.ai và Flow tối đa 200 job gần nhất mỗi luồng.</div>
+        <div className="queue-scope-note">
+          {hasQueueClientFilter
+            ? `Đang lọc trên ${combinedQueueJobs.length.toLocaleString("vi-VN")} tác vụ đã tải từ server.`
+            : `Thống kê hiển thị đúng toàn bộ hệ thống từ DB (${queueStatsReady ? Number(counts.total || 0).toLocaleString("vi-VN") : "—"} video). Đã tải ${combinedQueueJobs.length.toLocaleString("vi-VN")} tác vụ gần nhất — bấm “Tải thêm từ lịch sử” để xem các trang cũ hơn.`}
+        </div>
         <div className="queue-summary-row">
           <div className="queue-summary"><span className="summary-dot dot-all" /><strong>{queueStatsReady ? counts.total : "—"}</strong><span>tổng</span></div>
           <div className="queue-summary"><span className="summary-dot dot-processing" /><strong>{queueStatsReady ? counts.active : "—"}</strong><span>đang chạy</span></div>
           <div className="queue-summary"><span className="summary-dot dot-complete" /><strong>{queueStatsReady ? counts.completed : "—"}</strong><span>hoàn tất</span></div>
           <div className="queue-summary"><span className="summary-dot dot-cancelled" /><strong>{queueStatsReady ? counts.cancelled : "—"}</strong><span>đã huỷ</span></div>
           <div className="queue-summary"><span className="summary-dot dot-failed" /><strong>{queueStatsReady ? counts.failed : "—"}</strong><span>cần xử lý</span></div>
-          {!queueStatsReady ? <span className="queue-stats-loading" role="status" style={{ color: "#8c98aa", fontSize: 10 }}>Đang đồng bộ số liệu mới nhất…</span> : null}
+          {queueStatsSyncing ? <span className="queue-stats-loading" role="status" style={{ color: "#8c98aa", fontSize: 10 }}>Đang đồng bộ số liệu mới nhất…</span> : null}
         </div>
         <div className="queue-bulk-toolbar" aria-label="Thao tác hàng loạt">
           <div className="queue-bulk-selection">
-            {filteredSelectableQueueJobs.length ? <button type="button" className="button button-secondary" onClick={toggleAllFilteredJobs} disabled={jobsBulkDeleting || jobsCancelling}><ListChecks size={14} />{allFilteredSelectableQueueJobsSelected ? "Bỏ chọn kết quả" : "Chọn tất cả"} ({filteredSelectableQueueJobs.length})</button> : null}
-            {failedQueueJobs.length ? <button type="button" className="button button-secondary" onClick={toggleAllFailedJobs} disabled={jobsBulkDeleting || jobsCancelling}><CircleAlert size={14} />{failedQueueJobs.every((job) => selectedQueueKeys.has(queueJobSelectionKey(job))) ? "Bỏ chọn lỗi" : "Chọn lỗi"} ({failedQueueJobs.length})</button> : null}
-            {cancelledQueueJobs.length ? <button type="button" className="button button-secondary" onClick={toggleAllCancelledJobs} disabled={jobsBulkDeleting || jobsCancelling}><PowerOff size={14} />{cancelledQueueJobs.every((job) => selectedQueueKeys.has(queueJobSelectionKey(job))) ? "Bỏ chọn đã huỷ" : "Chọn đã huỷ"} ({cancelledQueueJobs.length})</button> : null}
-            {completedQueueJobs.length ? <button type="button" className="button button-secondary" onClick={toggleAllCompletedJobs} disabled={jobsBulkDeleting || jobsCancelling}><CheckCircle2 size={14} />{completedQueueJobs.every((job) => selectedQueueKeys.has(queueJobSelectionKey(job))) ? "Bỏ chọn hoàn tất" : "Chọn hoàn tất"} ({completedQueueJobs.length})</button> : null}
+            {totalSelectableCount ? <button type="button" className="button button-secondary" onClick={toggleAllFilteredJobs} disabled={jobsBulkDeleting || jobsCancelling || queueSelectingAll || queueLoadingMore}><ListChecks size={14} />{queueSelectingAll ? "Đang tải toàn bộ..." : `${allFilteredSelectableQueueJobsSelected ? "Bỏ chọn kết quả" : "Chọn tất cả"} (${totalSelectableCount})`}</button> : null}
+            {totalFailedCount ? <button type="button" className="button button-secondary" onClick={toggleAllFailedJobs} disabled={jobsBulkDeleting || jobsCancelling || queueSelectingAll || queueLoadingMore}><CircleAlert size={14} />{allFailedQueueJobsSelected ? "Bỏ chọn lỗi" : "Chọn lỗi"} ({totalFailedCount})</button> : null}
+            {totalCancelledCount ? <button type="button" className="button button-secondary" onClick={toggleAllCancelledJobs} disabled={jobsBulkDeleting || jobsCancelling || queueSelectingAll || queueLoadingMore}><PowerOff size={14} />{allCancelledQueueJobsSelected ? "Bỏ chọn đã huỷ" : "Chọn đã huỷ"} ({totalCancelledCount})</button> : null}
+            {totalCompletedCount ? <button type="button" className="button button-secondary" onClick={toggleAllCompletedJobs} disabled={jobsBulkDeleting || jobsCancelling || queueSelectingAll || queueLoadingMore}><CheckCircle2 size={14} />{allCompletedQueueJobsSelected ? "Bỏ chọn hoàn tất" : "Chọn hoàn tất"} ({totalCompletedCount})</button> : null}
           </div>
           <div className="queue-bulk-actions">
             <span className="queue-bulk-selected-count" aria-live="polite">{selectedQueueJobs.length} đã chọn</span>
@@ -6857,7 +6617,10 @@ export default function StudioShell() {
                 <table className="queue-table">
                   <thead><tr><th className="queue-check-cell"><input className="queue-checkbox" type="checkbox" checked={allVisibleSelectableQueueJobsSelected} onChange={(event) => toggleAllVisibleDeletableJobs(event.target.checked)} disabled={!visibleSelectableQueueJobs.length || jobsBulkDeleting || jobsCancelling} aria-label="Chọn các video có thể thao tác trên trang này" /></th><th>#</th><th>Prompt</th><th>{queueScope === "admin" ? "Người tạo / Profile" : "Profile tạo video"}</th><th>Cấu hình</th><th>Preview video</th><th>Gửi lúc</th><th>Trạng thái</th><th>Thao tác</th></tr></thead>
                   <tbody>
-                    {pagedFilteredJobs.map((job, index) => (
+                    {pagedFilteredJobs.map((job, index) => {
+                      const chatUrl = getQueueChatUrl(job);
+                      const chatKey = `${job.source || ""}:${String(job.id || "")}`;
+                      return (
                       <tr key={job.id + "-" + index}>
                         <td className="queue-check-cell"><input className="queue-checkbox" type="checkbox" checked={selectedQueueKeys.has(queueJobSelectionKey(job))} onChange={(event) => toggleQueueJobSelection(job, event.target.checked)} disabled={!isQueueJobBulkSelectable(job) || jobsBulkDeleting || jobsCancelling} title={isQueueJobBulkSelectable(job) ? "Chọn video để tải hoặc xoá hàng loạt" : "Job Muse/Flow đang chạy chỉ hỗ trợ thao tác riêng từng job"} aria-label={"Chọn " + (job.source === "muse" ? "video Muse" : job.source === "flow" ? "video Flow" : "video Seedance") + " " + job.id} /></td>
                         <td><span className="row-index">{String(pageStart + index).padStart(2, "0")}</span></td>
@@ -6873,9 +6636,26 @@ export default function StudioShell() {
                             {job.account ? (
                               <>
                                 <div className="queue-profile-name" title={job.account}><UsersRound size={13} /><span>{truncate(job.account, 24)}</span></div>
-                                {job.source === "dola" ? <button type="button" className="row-link queue-profile-open" onClick={() => openAccountProfile(job.account)} disabled={accountProfileActionName === job.account} title="Mở profile Chromium đã tạo task để kiểm tra">
+                                {chatUrl ? (
+                                  <>
+                                    <div className="queue-profile-chat-actions">
+                                      <button type="button" className="row-link queue-profile-open" onClick={() => void openQueueJobChat(job)} disabled={queueChatOpeningKey === chatKey} title={`Mở đúng profile ${job.account}: ${chatUrl}`}>
+                                        {queueChatOpeningKey === chatKey ? <LoaderCircle size={12} className="spin" /> : <Link2 size={12} />} {queueChatOpeningKey === chatKey ? "Đang mở..." : (job.source === "flow" ? "Mở link Flow" : "Mở link chat")}
+                                      </button>
+                                      <button type="button" className="icon-button-small queue-profile-copy" onClick={() => void copyQueueChatUrl(job)} aria-label="Copy link chat" title={`Copy URL: ${chatUrl}`}>
+                                        {copiedQueueChatKey === chatKey ? <Check size={12} /> : <Copy size={12} />}
+                                      </button>
+                                    </div>
+                                    <code className="queue-profile-chat-url" title={chatUrl}>{truncate(chatUrl.replace(/^https?:\/\//, ""), 30)}</code>
+                                  </>
+                                ) : job.source === "dola" ? <button type="button" className="row-link queue-profile-open" onClick={() => openAccountProfile(job.account)} disabled={accountProfileActionName === job.account} title="Mở profile Chromium đã tạo task để kiểm tra">
                                   <ExternalLink size={12} /> {accountProfileActionName === job.account ? "Đang mở" : "Mở"}
                                 </button> : null}
+                              </>
+                            ) : chatUrl ? (
+                              <>
+                                <span className="queue-profile-pending">Chưa gán profile</span>
+                                <code className="queue-profile-chat-url" title={chatUrl}>{truncate(chatUrl.replace(/^https?:\/\//, ""), 30)}</code>
                               </>
                             ) : <span className="queue-profile-pending">Chưa gán profile</span>}
                           </div>
@@ -6886,21 +6666,46 @@ export default function StudioShell() {
                         <td><div>{renderStatus(job.status)}{job.error ? <small className="row-error" title={(job.failureCode ? "[" + job.failureCode + "] " : "") + job.error}>{job.failureCode ? "[" + job.failureCode + "] " : ""}{truncate(job.error, 46)}</small> : null}{job.status === "failed" && Number(job.retryCount || 0) > 0 ? <small className="row-retry-count">Đã tạo lại {Number(job.retryCount)} lần</small> : null}</div></td>
                         <td>{job.source === "dola" ? renderJobActions(job) : renderExternalJobActions(job)}</td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
               <div className="queue-pagination" aria-label="Phân trang hàng đợi render">
-                <span>Hiển thị {pageStart}–{pageEnd}/{filteredJobs.length} video · {QUEUE_PAGE_SIZE}/trang</span>
+                <span>
+                  Hiển thị {pageStart}–{pageEnd}/{filteredJobs.length.toLocaleString("vi-VN")} đã tải
+                  {!hasQueueClientFilter && queueStatsReady ? ` (tổng ${activeFilterTotal.toLocaleString("vi-VN")} trong hệ thống)` : ""}
+                  {` · ${QUEUE_PAGE_SIZE}/trang`}
+                </span>
                 <div className="queue-pagination-controls">
-                  <button type="button" className="button button-secondary" onClick={() => setQueuePage((current) => Math.max(1, current - 1))} disabled={activeQueuePage <= 1}>Trước</button>
+                  {hasMoreFromServer ? (
+                    <button type="button" className="button button-secondary" onClick={() => void loadMoreQueueJobs()} disabled={queueLoadingMore}>
+                      {queueLoadingMore ? "Đang tải..." : "Tải thêm từ lịch sử"}
+                    </button>
+                  ) : null}
+                  <button type="button" className="button button-secondary" onClick={() => setQueuePage((current) => Math.max(1, current - 1))} disabled={activeQueuePage <= 1 || queueLoadingMore}>Trước</button>
                   <strong>Trang {activeQueuePage}/{queuePageCount}</strong>
-                  <button type="button" className="button button-secondary" onClick={() => setQueuePage((current) => Math.min(queuePageCount, current + 1))} disabled={activeQueuePage >= queuePageCount}>Sau</button>
+                  <button
+                    type="button"
+                    className="button button-secondary"
+                    onClick={() => {
+                      if (activeQueuePage < queuePageCount) {
+                        setQueuePage((current) => Math.min(queuePageCount, current + 1));
+                      } else if (hasMoreFromServer) {
+                        void loadMoreQueueJobs().then((loaded) => {
+                          if (loaded) setQueuePage((current) => current + 1);
+                        });
+                      }
+                    }}
+                    disabled={(activeQueuePage >= queuePageCount && !hasMoreFromServer) || queueLoadingMore}
+                  >
+                    {activeQueuePage >= queuePageCount && hasMoreFromServer ? "Tải trang sau" : "Sau"}
+                  </button>
                 </div>
               </div>
             </>
           ) : (
-            <div className="empty-queue"><div className="empty-icon"><FolderOpen size={25} /></div><h3>{hasQueueDateFilter || queueSearch.trim() || queueFilter !== "all" ? "Không có job phù hợp" : "Hàng đợi đang trống"}</h3><p>{hasQueueDateFilter || queueSearch.trim() || queueFilter !== "all" ? "Không tìm thấy job theo bộ lọc hiện tại." : "Gửi batch đầu tiên để các prompt xuất hiện ở đây."}</p>{hasQueueDateFilter || queueSearch.trim() || queueFilter !== "all" ? <button type="button" className="button button-secondary" onClick={() => { setQueueDateStart(""); setQueueDateEnd(""); setQueueSearch(""); setQueueFilter("all"); }}>Xoá bộ lọc</button> : <button className="button button-primary" onClick={() => selectView("batch")}><Plus size={16} /> Tạo batch</button>}</div>
+            <div className="empty-queue"><div className="empty-icon"><FolderOpen size={25} /></div><h3>{hasActiveQueueFilters ? "Không có job phù hợp" : "Hàng đợi đang trống"}</h3><p>{hasActiveQueueFilters ? "Không tìm thấy job theo bộ lọc hiện tại." : "Gửi batch đầu tiên để các prompt xuất hiện ở đây."}</p>{hasActiveQueueFilters ? <button type="button" className="button button-secondary" onClick={() => { setQueueDateStart(""); setQueueDateEnd(""); setQueueSearch(""); setQueueFilter("all"); setQueueSource("all"); }}>Xoá bộ lọc</button> : <button className="button button-primary" onClick={() => selectView("batch")}><Plus size={16} /> Tạo batch</button>}</div>
           )}
         </div>
         {jobInfo ? renderJobInfoModal() : null}
@@ -6959,7 +6764,7 @@ export default function StudioShell() {
     return (
       <section className="proxy-management-page">
         <div className="section-toolbar">
-          <div><div className="panel-kicker">PROXY MANAGEMENT</div><h1>Quản lý proxy</h1><p>Quản lý endpoint, kiểm tra IP và chia đều proxy cho các profile Seedance. Proxy đang lỗi và được bật sẽ tự kiểm tra lại mỗi 2 phút khi trang này mở.</p></div>
+          <div><div className="panel-kicker">PROXY MANAGEMENT</div><h1>Quản lý proxy</h1><p>Quản lý endpoint, kiểm tra IP và chia đều proxy cho các profile Muse và Flow. Proxy đang lỗi và được bật sẽ tự kiểm tra lại mỗi 2 phút khi trang này mở.</p></div>
           <button className="button button-secondary" onClick={() => loadProxies()} disabled={proxyLoading || proxyDistributing || proxyfbBulkRotating}><RefreshCw size={15} className={proxyLoading ? "spin" : ""} /> Làm mới</button>
         </div>
 
@@ -7007,7 +6812,7 @@ export default function StudioShell() {
             <span className="account-selection-count">{proxySelectedIds.length ? proxySelectedIds.length + " đã chọn" : "Chưa chọn proxy"}</span>
             <button type="button" className="mini-action mini-action-relogin proxy-distribute-action" onClick={() => rotateSelectedProxyfb(false)} disabled={!selectedProxyfbCount || proxyfbBulkRotating || proxyTesting || proxyDeleting || proxyDistributing || proxyLoading}>{proxyfbBulkRotating ? "Đang đổi IP..." : "Đổi IP " + selectedProxyfbCount + " đã chọn"}</button>
             <button type="button" className="mini-action" onClick={() => rotateSelectedProxyfb(true)} disabled={!availableProxyfbCount || proxyfbBulkRotating || proxyTesting || proxyDeleting || proxyDistributing || proxyLoading}>Đổi IP tất cả ({availableProxyfbCount})</button>
-            <label className="proxy-distribution-scope">Chia proxy cho<select value={proxyDistributeScope} onChange={(event) => setProxyDistributeScope(event.target.value)} disabled={proxyDistributing || proxyAssigning || proxyLoading || proxyTesting || proxyDeleting || proxyfbBulkRotating} aria-label="Nhóm profile nhận proxy"><option value="active">Profile đang hoạt động</option><option value="unauthenticated">Profile chưa đăng nhập</option><option value="all">Tất cả profile</option></select></label>
+            <label className="proxy-distribution-scope">Chia proxy cho<select value={proxyDistributeScope} onChange={(event) => setProxyDistributeScope(event.target.value)} disabled={proxyDistributing || proxyAssigning || proxyLoading || proxyTesting || proxyDeleting || proxyfbBulkRotating} aria-label="Nhóm profile nhận proxy"><option value="muse">Profile Muse</option><option value="flow">Profile Flow</option><option value="all">Tất cả profile</option></select></label>
             <button type="button" className="mini-action mini-action-relogin proxy-distribute-action" onClick={distributeProxiesEvenly} disabled={!distributeAccountCount || !distributeProxyCount || proxyDistributing || proxyAssigning || proxyLoading || proxyTesting || proxyDeleting || proxyfbBulkRotating}>{proxyDistributing ? "Đang chia đều..." : "Chia đều " + distributeProxyCount + " proxy / " + distributeAccountCount + " profile"}</button>
             <button type="button" className="mini-action" onClick={() => testSelectedProxies(false)} disabled={!proxySelectedIds.length || proxyTesting || proxyDeleting || proxyDistributing || proxyfbBulkRotating}>{proxyTesting ? "Đang kiểm tra..." : "Kiểm tra đã chọn"}</button>
             <button type="button" className="mini-action" onClick={() => testSelectedProxies(true)} disabled={!proxies.length || proxyTesting || proxyDeleting || proxyDistributing || proxyfbBulkRotating}>Kiểm tra tất cả</button>
@@ -7034,55 +6839,39 @@ export default function StudioShell() {
               <td><div className="account-actions">{isProxyfb ? <button type="button" className="mini-action" onClick={() => rotateProxyfb(proxy)} disabled={proxyfbRotatingId === proxy.id || proxyTesting || proxyDeleting || proxyDistributing || proxyRenameSubmitting || proxyfbBulkRotating}>{proxyfbRotatingId === proxy.id ? "Đang đổi IP..." : "Đổi IP"}</button> : null}<button type="button" className="mini-action" onClick={() => testSelectedProxiesForOne(proxy.id)} disabled={proxyTesting || proxyDeleting || proxyfbRotatingId === proxy.id || proxyDistributing || proxyRenameSubmitting || proxyfbBulkRotating}>Kiểm tra</button><button type="button" className="mini-action mini-action-danger" onClick={() => deleteOneProxy(proxy.id, proxy.name)} disabled={proxyTesting || proxyDeleting || proxyfbRotatingId === proxy.id || proxyDistributing || proxyRenameSubmitting || proxyfbBulkRotating}>Xóa</button></div></td>
             </tr>;
           })}</tbody></table></div> : <div className="account-empty"><div className="empty-icon"><Network size={22} /></div><h3>Chưa có proxy quản lý</h3><p>Nhập rotating proxy ở khung trên để gán cho từng profile.</p></div>}
-          <div className="proxy-assign-toolbar"><strong>Gán proxy cho profile đã chọn</strong><select value={proxyBulkAssignId} onChange={(event) => setProxyBulkAssignId(event.target.value)} disabled={!selectedAccountNames.length || proxyAssigning || proxyDistributing}><option value="">Proxy mặc định / bỏ gán</option>{proxies.filter((proxy) => proxy.enabled).map((proxy) => <option value={proxy.id} key={proxy.id}>{proxy.name} · {proxy.source === "proxyfb" ? "ProxyFB API" : proxy.mode}</option>)}</select><button type="button" className="mini-action mini-action-relogin" onClick={() => assignProxyToAccounts(selectedAccountNames, proxyBulkAssignId)} disabled={!selectedAccountNames.length || proxyAssigning || proxyDistributing}>{proxyAssigning ? "Đang gán..." : "Gán cho " + (selectedAccountNames.length || "profile")}</button><small>{selectedProxyForBulk ? selectedProxyForBulk.host + ":" + selectedProxyForBulk.port : "Profile không chọn proxy sẽ dùng DOLA_PROXY mặc định."}</small><small className="proxy-distribute-note">“Chia đều” mặc định áp dụng cho profile đang hoạt động; có thể chọn profile chưa đăng nhập hoặc toàn bộ profile. Với nhóm đã chọn, profile đang bận/đăng nhập sẽ được bỏ qua. Phân bổ theo vòng tròn: proxy 1 → profile 1, proxy 2 → profile 2, rồi lặp lại. Profile đang mở cần đóng/mở lại để nhận proxy mới.</small></div>
+          <div className="proxy-assign-toolbar"><strong>Gán proxy cho profile đã chọn</strong><select value={proxyBulkAssignId} onChange={(event) => setProxyBulkAssignId(event.target.value)} disabled={!selectedAccountNames.length || proxyAssigning || proxyDistributing}><option value="">Proxy mặc định / bỏ gán</option>{enabledProxies.map((proxy) => <option value={proxy.id} key={proxy.id}>{proxy.name} · {proxy.source === "proxyfb" ? "ProxyFB API" : proxy.mode}</option>)}</select><button type="button" className="mini-action mini-action-relogin" onClick={() => assignProxyToAccounts(selectedAccountNames, proxyBulkAssignId)} disabled={!selectedAccountNames.length || proxyAssigning || proxyDistributing}>{proxyAssigning ? "Đang gán..." : "Gán cho " + (selectedAccountNames.length || "profile")}</button><small>{selectedProxyForBulk ? selectedProxyForBulk.host + ":" + selectedProxyForBulk.port : "Profile không chọn proxy sẽ dùng DOLA_PROXY mặc định."}</small><small className="proxy-distribute-note">“Chia đều” mặc định áp dụng cho profile đang hoạt động; có thể chọn profile chưa đăng nhập, profile không bật Flow/Muse hoặc toàn bộ profile. Nhóm không bật Flow/Muse loại các profile đang bật một trong hai chế độ. Với nhóm đang hoạt động hoặc chưa đăng nhập, profile đang bận/đăng nhập được bỏ qua. Phân bổ theo vòng tròn: proxy 1 → profile 1, proxy 2 → profile 2, rồi lặp lại. Profile đang mở cần đóng/mở lại để nhận proxy mới.</small></div>
         </div>
       </section>
     );
   }
 
   function renderAccounts() {
-    const isLoggedIn = (account) => account.login_ok === 1;
-    const isLoggedInAndActive = (account) => isLoggedIn(account)
-      && !account.rate_limited
-      && account.cooldown_reason !== "risk_control";
-    const isRateLimited = (account) => Boolean(account.rate_limited);
-    const isUnauthenticated = (account) => !isLoggedIn(account) && !isRateLimited(account);
-    const loggedInAccounts = accounts.filter(isLoggedInAndActive).length;
-    const inactiveAccounts = accounts.filter(isUnauthenticated).length;
-    const readyAccounts = accounts.filter((account) => {
-      if (typeof account.dispatch_eligible === "boolean") return account.dispatch_eligible;
-      return Boolean(account.scheduling)
-        && !account.cooling
-        && !account.rate_limited
-        && Number(account.used_today || 0) < Number(account.limit || 10)
-        && account.login_ok !== false
-        && account.login_ok !== 0
-        && account.login_ok !== "0"
-        && !account.busy;
-    }).length;
-    const riskControlAccounts = accounts.filter((account) => (
-      account.cooldown_reason === "risk_control"
-    )).length;
-    const rateLimitedAccounts = accounts.filter((account) => Boolean(account.rate_limited)).length;
-    const lowCreditAccounts = accounts.filter((account) => {
-      const balance = account.credit_balance == null ? null : Number(account.credit_balance);
-      return balance !== null && Number.isFinite(balance) && balance < 2;
-    }).length;
+    const accountSearchTerm = accountSearch.trim().toLowerCase();
     const filteredAccounts = accounts.filter((account) => {
-      const matchesActivity = accountActivityFilter === "all"
-        || (accountActivityFilter === "active" && isLoggedInAndActive(account))
-        || (accountActivityFilter === "unauthenticated" && isUnauthenticated(account))
-        || (accountActivityFilter === "rate_limit" && Boolean(account.rate_limited))
-        || (accountActivityFilter === "risk_control" && account.cooldown_reason === "risk_control");
       const matchesMuse = accountMuseFilter === "all"
         || (accountMuseFilter === "enabled" && account.muse_enabled !== false)
-        || (accountMuseFilter === "disabled" && account.muse_enabled === false);
+        || (accountMuseFilter === "disabled" && account.muse_enabled === false)
+        || (accountMuseFilter === "weekly" && account.muse_weekly_until > 0);
       const matchesFlow = accountFlowFilter === "all"
         || (accountFlowFilter === "enabled" && account.flow_enabled === true)
         || (accountFlowFilter === "disabled" && account.flow_enabled !== true);
-      return matchesActivity && matchesMuse && matchesFlow;
+      if (!matchesMuse || !matchesFlow) return false;
+      if (!accountSearchTerm) return true;
+      const haystack = [
+        account.email,
+        account.google_email,
+        account.name,
+        account.proxy_name,
+        account.note
+      ].filter(Boolean).join(" ").toLowerCase();
+      return haystack.includes(accountSearchTerm);
     });
-    const remainingTasks = accounts.reduce((total, account) => total + Number(account.remaining || 0), 0);
+    const accountPageCount = Math.max(1, Math.ceil(filteredAccounts.length / ACCOUNTS_PAGE_SIZE));
+    const activeAccountPage = Math.min(accountPage, accountPageCount);
+    const accountPageOffset = (activeAccountPage - 1) * ACCOUNTS_PAGE_SIZE;
+    const pagedAccounts = filteredAccounts.slice(accountPageOffset, accountPageOffset + ACCOUNTS_PAGE_SIZE);
+    const accountPageStart = filteredAccounts.length ? accountPageOffset + 1 : 0;
+    const accountPageEnd = Math.min(accountPageOffset + pagedAccounts.length, filteredAccounts.length);
     const accountStatus = (account) => {
       const job = accountJobs[account.name];
       if (job?.kind === "profile-sync" && (job.status === "queued" || job.status === "running")) {
@@ -7103,56 +6892,36 @@ export default function StudioShell() {
           : "Lỗi đồng bộ session";
         return { label, tone: "failed" };
       }
-      if (job?.kind !== "muse-login" && job?.status === "queued") {
-        const wait = Number(job.wait_seconds || 0);
-        return { label: wait > 0 ? "Chờ " + wait + "s" : "Đang chờ lượt", tone: "queued" };
-      }
-      if (job?.kind !== "muse-login" && job?.status === "running") return { label: <>Đang đăng nhập <button type="button" className="mini-action" disabled={accountProfileActionName === account.name} onClick={() => pauseProfileSync(account.name, "login")}>{accountProfileActionName === account.name ? "Đang dừng..." : "Tạm dừng"}</button></>, tone: "processing" };
-      if (job?.kind !== "muse-login" && job?.status === "paused") return { label: "Đã tạm dừng đăng nhập", tone: "queued" };
-      if (job?.kind !== "muse-login" && job?.status === "failed") return { label: "Đăng nhập lỗi", tone: "failed" };
-      if (account.cooldown_reason === "risk_control") {
-        return {
-          label: account.cooling ? "Tạm nghỉ risk-control" : "Chờ kiểm tra risk-control",
-          tone: "queued",
-        };
-      }
-      if (account.cooling && account.cooldown_reason === "provider_busy") {
-        return { label: "Tạm nghỉ · Dola quá tải", tone: "queued" };
-      }
-      if (account.rate_limited) {
-        return { label: "Tạm dừng · Dola rate-limit", tone: "queued" };
-      }
-      if (Number(account.used_today || 0) >= Number(account.limit || 10)) {
-        return { label: "Hết lượt nội bộ hôm nay", tone: "queued" };
-      }
-      if (account.login_ok === false || account.login_ok === 0 || account.login_ok === "0") {
-        return { label: "Hết phiên", tone: "failed" };
-      }
-      if (account.scheduling === false) {
-        return { label: "Điều phối thủ công đã tắt", tone: "unknown" };
-      }
-      if (account.busy) {
-        return { label: "Đang xử lý job khác", tone: "processing" };
-      }
-      if (account.login_ok === 1) return { label: "Đang hoạt động", tone: "completed" };
-      return { label: "Chưa xác minh", tone: "unknown" };
+      if (account.busy) return { label: "Đang bận", tone: "queued" };
+      if (openProfiles[account.name]) return { label: "Đang mở", tone: "queued" };
+      if (!account.muse_enabled && !account.flow_enabled) return { label: "Đã tắt", tone: "unknown" };
+      const ready = (account.muse_enabled && account.muse_login_ok) || (account.flow_enabled && account.flow_login_ok);
+      return ready ? { label: "Sẵn sàng", tone: "completed" } : { label: "Chưa đăng nhập", tone: "unknown" };
     };
-    const deletableAccounts = accounts.filter((account) => {
-      const jobStatus = accountJobs[account.name]?.status;
-      return jobStatus !== "queued" && jobStatus !== "running" && !openProfiles[account.name];
-    });
-    const deletableNames = filteredAccounts.filter((account) => deletableAccounts.includes(account)).map((account) => account.name);
+    const deletableNameSet = new Set(
+      accounts
+        .filter((account) => {
+          const jobStatus = accountJobs[account.name]?.status;
+          return jobStatus !== "queued" && jobStatus !== "running" && !openProfiles[account.name];
+        })
+        .map((account) => account.name)
+    );
+    const deletableNames = filteredAccounts
+      .filter((account) => deletableNameSet.has(account.name))
+      .map((account) => account.name);
     const allDeletableSelected = deletableNames.length > 0
-      && deletableNames.every((name) => selectedAccountNames.includes(name));
+      && deletableNames.every((name) => selectedAccountSet.has(name));
     const museEnabledCount = accounts.filter((account) => account.muse_enabled !== false).length;
     const museDisabledCount = accounts.length - museEnabledCount;
+    const museWeeklyCount = accounts.filter((account) => account.muse_weekly_until > 0).length;
     const flowEnabledCount = accounts.filter((account) => account.flow_enabled === true).length;
+    const initialAccountsLoading = accountsLoading && !accounts.length;
 
     return (
       <section className="accounts-section">
         <div className="section-toolbar">
-          <div><div className="panel-kicker">SEEDANCE ACCOUNT POOL</div><h1>Tài khoản Seedance</h1><p>Đăng nhập Google một lần, Gateway lưu session và thông tin đăng nhập mã hoá theo từng profile để tái sử dụng.</p></div>
-          <div className="toolbar-actions"><button className="button button-secondary" type="button" onClick={() => selectView("proxies")}><Network size={15} /> Quản lý proxy</button><button className="button button-secondary" type="button" onClick={loadAccounts} disabled={accountsLoading}><RefreshCw size={15} className={accountsLoading ? "spin" : ""} /> Làm mới</button></div>
+          <div><div className="panel-kicker">MUSE · GOOGLE FLOW</div><h1>Tài khoản Muse và Flow</h1><p>Quản lý hồ sơ Chromium, phiên đăng nhập và proxy cho từng dịch vụ.</p></div>
+          <div className="toolbar-actions"><button className="button button-secondary" type="button" onClick={() => selectView("proxies")}><Network size={15} /> Quản lý proxy</button><button className="button button-secondary" type="button" onClick={() => void loadAccounts()} disabled={accountsRefreshing}><RefreshCw size={15} className={accountsRefreshing ? "spin" : ""} /> Làm mới</button></div>
         </div>
 
         {accountNotice ? <div className="account-banner account-banner-success"><CheckCircle2 size={16} /><span>{accountNotice}</span><button onClick={() => setAccountNotice("")} aria-label="Đóng thông báo"><X size={14} /></button></div> : null}
@@ -7164,67 +6933,54 @@ export default function StudioShell() {
 
         <div className="account-summary-grid">
           <div className="account-summary-card"><div className="stat-icon stat-blue"><UsersRound size={17} /></div><div><span>Tài khoản trong pool</span><strong>{accounts.length}</strong></div></div>
-          <div className="account-summary-card" title="Các profile chưa bị chặn cứng và có thể được bộ điều phối chọn; cache credit cũ không tự tắt điều phối."><div className="stat-icon stat-mint"><CheckCircle2 size={17} /></div><div><span>Profile có thể được chọn</span><strong>{readyAccounts}</strong></div></div>
-          <div className="account-summary-card"><div className="stat-icon stat-violet"><ShieldCheck size={17} /></div><div><span>Risk-control</span><strong>{riskControlAccounts}</strong></div></div>
           <div className="account-summary-card" title="Chỉ các profile bật Flow mới được chọn để tạo ảnh Google Flow."><div className="stat-icon stat-violet"><Sparkles size={17} /></div><div><span>Profile bật Flow</span><strong>{flowEnabledCount} / {accounts.length}</strong></div></div>
           <div className="account-summary-card" title="Các profile được bật cho batch Muse.ai."><div className="stat-icon stat-violet"><Sparkles size={17} /></div><div><span>Profile bật Muse</span><strong>{museEnabledCount} / {accounts.length}</strong></div></div>
-          <div className="account-summary-card"><div className="stat-icon stat-orange"><Clock3 size={17} /></div><div><span>Rate-limit</span><strong>{rateLimitedAccounts}</strong></div></div>
-          <div className="account-summary-card" title="Số dư thấp không khóa profile; Dola quyết định theo chế độ và chi phí của yêu cầu."><div className="stat-icon stat-orange"><CircleAlert size={17} /></div><div><span>Số dư thấp · vẫn thử</span><strong>{lowCreditAccounts}</strong></div></div>
-          <div className="account-summary-card"><div className="stat-icon stat-blue"><Gauge size={17} /></div><div><span>Lượt nội bộ còn lại · toàn pool</span><strong>{remainingTasks}</strong></div></div>
         </div>
 
         <div className="account-manual-profile panel">
           <div className="account-manual-profile-copy">
             <div className="panel-kicker">MANUAL SIGN IN</div>
             <h2>Tạo profile để tự đăng nhập</h2>
-            <p>Tạo profile Chromium trống, chọn dịch vụ cần dùng rồi tự đăng nhập. Chọn Flow để bật profile cho Google Flow và mở thẳng trang đăng nhập.</p>
+            <p>Chọn Muse hoặc Google Flow để mở trang đăng nhập của dịch vụ.</p>
           </div>
           <form className="account-manual-profile-form" onSubmit={createManualProfile}>
             <label className="account-field">
-              <span>Email Google hoặc tên profile</span>
+              <span>Email hoặc tên profile</span>
               <input value={manualProfileIdentifier} onChange={(event) => setManualProfileIdentifier(event.target.value)} maxLength={255} placeholder="ten@gmail.com hoặc ten-profile" autoComplete="off" disabled={manualProfileSubmitting || accountSubmitting} />
               <small>Email tạo tên profile tự động; tên tự đặt chỉ gồm chữ không dấu, số, dấu - hoặc _.</small>
             </label>
             <label className="account-field">
               <span>Dịch vụ sử dụng</span>
               <select value={manualProfilePurpose} onChange={(event) => setManualProfilePurpose(event.target.value)} disabled={manualProfileSubmitting || accountSubmitting}>
-                <option value="dola">Dola</option>
                 <option value="muse">Muse</option>
                 <option value="flow">Google Flow</option>
-                <option value="both">Dola và Muse</option>
               </select>
               <small>Thiết lập dịch vụ ban đầu và mở trang tương ứng để đăng nhập.</small>
             </label>
-            <button className="button button-submit" type="submit" disabled={manualProfileSubmitting || accountSubmitting || accountsLoading || !manualProfileIdentifier.trim()}><UserPlus size={15} />{manualProfileSubmitting ? "Đang tạo và mở..." : "Tạo và mở profile"}</button>
+            <label className="account-field">
+              <span>Proxy</span>
+              <select value={manualProxyId} onChange={(event) => setManualProxyId(event.target.value)} disabled={manualProfileSubmitting || accountSubmitting}>
+                <option value="">Mặc định</option>
+                {enabledProxies.map((proxy) => <option key={proxy.id} value={proxy.id}>{proxy.name}</option>)}
+              </select>
+              <small>Áp dụng trước khi mở profile.</small>
+            </label>
+            <button className="button button-submit" type="submit" disabled={manualProfileSubmitting || accountSubmitting || initialAccountsLoading || !manualProfileIdentifier.trim()}><UserPlus size={15} />{manualProfileSubmitting ? "Đang tạo và mở..." : "Tạo và mở profile"}</button>
           </form>
         </div>
 
         <div className="account-layout">
-          <form className="panel account-form" onSubmit={submitBulkAccounts}>
-            <div className="panel-heading"><div><div className="panel-kicker">BULK LOGIN</div><h2>Đăng nhập hàng loạt</h2></div><Layers3 size={18} className="heading-icon" /></div>
-            <textarea className="bulk-account-input" value={bulkAccountText} onChange={(event) => setBulkAccountText(event.target.value)} spellCheck="false" rows={9} />
-            <div className="bulk-account-meta"><span><span className="toolbar-dot" /> {bulkAccounts.accounts.length} dòng sẵn sàng gửi</span>{bulkAccounts.errors.length ? <span>{bulkAccounts.errors.length} dòng lỗi</span> : null}</div>
-            {bulkAccounts.errors.length ? <div className="bulk-account-errors" role="status">{bulkAccounts.errors.slice(0, 4).map((message) => <span key={message}><CircleAlert size={12} /> {message}</span>)}{bulkAccounts.errors.length > 4 ? <small>… và {bulkAccounts.errors.length - 4} dòng khác</small> : null}</div> : null}
-            <button className="button button-submit account-submit" type="submit" disabled={accountSubmitting}><Layers3 size={16} />{accountSubmitting ? "Đang khởi tạo..." : "Bắt đầu đăng nhập hàng loạt"}<ArrowUpRight size={15} /></button>
-          </form>
 
           <div className="panel account-list-panel">
             <div className="panel-heading"><div><div className="panel-kicker">CONNECTED ACCOUNTS</div><h2>Danh sách tài khoản</h2></div><span className="account-count-pill">{filteredAccounts.length === accounts.length ? accounts.length : filteredAccounts.length + "/" + accounts.length} tài khoản</span></div>
-            <p className="panel-help">Đăng nhập thành công sẽ tự bật “Điều phối” cho Dola. Các công tắc Dola, Muse và Flow độc lập; bật Flow để thêm profile vào nhóm chạy ảnh Google Flow. Mỗi profile Flow xử lý tối đa 5 job cùng lúc. Mở profile Chromium để kiểm tra session trực tiếp; sau khi đóng profile, Gateway đồng bộ trạng thái các dịch vụ đang bật, gồm Dola/Muse/Flow. Khi đang mở, tài khoản tạm thời không nhận render. Proxy được cố định lúc Chromium khởi động; nếu proxy vào Google nhưng Dola timeout, profile vẫn giữ mở và thông báo sẽ ghi rõ lỗi điều hướng. Chọn “Chọn risk-control” để lọc các profile đang Tạm nghỉ risk-control, sau đó dùng “Login Dola” để truy cập dola.com bằng Gmail trong đúng profile. Với tài khoản hết phiên, “Đăng nhập lại đã chọn” ưu tiên credential mã hoá; “Login Dola” dùng session Gmail hiện có và giữ nguyên profile. “Lượt nội bộ” không phải số credit Dola: chỉ ghi nhận sau khi Dola trả video, Gateway tải và kiểm tra file hợp lệ. Nếu conversation còn đang tạo, Gateway tự mở poll tiếp và không gửi trùng. Nếu Dola đã nhận conversation nhưng render thất bại, credit do Dola quyết định và Gateway không thể hoàn tiền.</p>
-            <div className="account-activity-filter" role="group" aria-label="Lọc theo trạng thái tài khoản Dola">
-              <span>Lọc trạng thái:</span>
-              <button type="button" className={accountActivityFilter === "all" ? "activity-filter-active" : ""} onClick={() => setAccountActivityFilter("all")}>Tất cả ({accounts.length})</button>
-              <button type="button" className={accountActivityFilter === "unauthenticated" ? "activity-filter-active" : ""} onClick={() => setAccountActivityFilter("unauthenticated")}>Chưa đăng nhập ({inactiveAccounts})</button>
-              <button type="button" className={accountActivityFilter === "active" ? "activity-filter-active" : ""} onClick={() => setAccountActivityFilter("active")}>Đăng nhập / hoạt động ({loggedInAccounts})</button>
-              <button type="button" className={accountActivityFilter === "rate_limit" ? "activity-filter-active" : ""} onClick={() => setAccountActivityFilter("rate_limit")}>Rate limit ({rateLimitedAccounts})</button>
-              <button type="button" className={accountActivityFilter === "risk_control" ? "activity-filter-active" : ""} onClick={() => setAccountActivityFilter("risk_control")}>Risk control ({riskControlAccounts})</button>
-            </div>
+            <p className="panel-help">Chọn “Mở profile” để đăng nhập. Sau khi đóng cửa sổ, Gateway kiểm tra phiên Muse và Flow đã bật. Thay đổi proxy có hiệu lực ở lần mở tiếp theo.</p>
             <div className="account-provider-filter-row">
               <div className="account-activity-filter account-muse-filter" role="group" aria-label="Lọc theo trạng thái sử dụng Muse">
                 <span>Lọc profile Muse:</span>
                 <button type="button" className={accountMuseFilter === "all" ? "activity-filter-active" : ""} onClick={() => setAccountMuseFilter("all")}>Tất cả ({accounts.length})</button>
                 <button type="button" className={accountMuseFilter === "enabled" ? "activity-filter-active" : ""} onClick={() => setAccountMuseFilter("enabled")}>Muse bật ({museEnabledCount})</button>
                 <button type="button" className={accountMuseFilter === "disabled" ? "activity-filter-active" : ""} onClick={() => setAccountMuseFilter("disabled")}>Muse tắt ({museDisabledCount})</button>
+                <button type="button" className={accountMuseFilter === "weekly" ? "activity-filter-active" : ""} onClick={() => setAccountMuseFilter("weekly")}>Hết lượt video tuần ({museWeeklyCount})</button>
               </div>
               <div className="account-activity-filter account-flow-filter" role="group" aria-label="Lọc theo trạng thái sử dụng Google Flow">
                 <span>Lọc profile Flow:</span>
@@ -7233,23 +6989,34 @@ export default function StudioShell() {
                 <button type="button" className={accountFlowFilter === "disabled" ? "activity-filter-active" : ""} onClick={() => setAccountFlowFilter("disabled")}>Flow tắt ({accounts.length - flowEnabledCount})</button>
               </div>
             </div>
+            <div className="account-activity-filter account-search-row">
+              <label className="queue-search account-search" aria-label="Tìm kiếm tài khoản">
+                <Search size={14} />
+                <input
+                  type="search"
+                  value={accountSearch}
+                  onChange={(event) => setAccountSearch(event.target.value)}
+                  placeholder="Tìm theo email, tên profile, proxy hoặc ghi chú..."
+                />
+                {accountSearch ? (
+                  <button type="button" className="mini-action" onClick={() => setAccountSearch("")} aria-label="Xoá tìm kiếm">
+                    <X size={12} />
+                  </button>
+                ) : null}
+              </label>
+            </div>
             <p className="account-muse-note"><Sparkles size={13} /><span>{museEnabledCount} profile đang dùng cho Muse. Gateway tự cân bằng batch giữa nhóm này; chọn profile rồi bấm “Đăng nhập Muse” để điền email và tự lấy mã mới trong Gmail nếu cần.</span></p>
             <div className="account-bulk-toolbar account-bulk-toolbar-sticky" aria-label="Thao tác tài khoản đã chọn">
-              <label className="account-select-toggle"><input className="account-checkbox" type="checkbox" checked={allDeletableSelected} onChange={(event) => toggleAllAccountSelection(deletableNames, event.target.checked)} disabled={!deletableNames.length || accountsLoading || accountsBulkDeleting || accountsBulkScheduling} /><span>Chọn tất cả có thể thao tác</span></label>
-              <button type="button" className="mini-action mini-action-relogin account-select-unauthenticated" onClick={selectUnauthenticatedAccounts} disabled={!reloginEligibleAccounts.length || accountsLoading || accountsBulkDeleting || accountsBulkScheduling || accountSubmitting}><UserPlus size={13} /> Chọn chưa đăng nhập</button>
-              <button type="button" className="mini-action mini-action-relogin account-select-risk-control" onClick={selectRiskControlAccounts} disabled={!riskControlEligibleAccounts.length || accountsLoading || accountsBulkDeleting || accountsBulkScheduling || accountsBulkSessionRelogin || accountSubmitting}><ShieldCheck size={13} /> Chọn risk-control ({riskControlEligibleAccounts.length})</button>
+              <label className="account-select-toggle"><input className="account-checkbox" type="checkbox" checked={allDeletableSelected} onChange={(event) => toggleAllAccountSelection(deletableNames, event.target.checked)} disabled={!deletableNames.length || initialAccountsLoading || accountsBulkDeleting || accountsBulkScheduling} /><span>Chọn tất cả có thể thao tác</span></label>
               <span className="account-selection-count">{selectedAccountNames.length ? selectedAccountNames.length + " đã chọn" : "Chưa chọn tài khoản"}</span>
-              <button type="button" className="mini-action mini-action-relogin account-bulk-relogin" onClick={startBulkRelogin} disabled={!selectedReloginAccounts.length || accountsLoading || accountsBulkDeleting || accountsBulkScheduling || accountSubmitting}><UserPlus size={13} />{selectedReloginAccounts.length ? "Đăng nhập lại " + selectedReloginAccounts.length + " đã chọn" : "Đăng nhập lại đã chọn"}</button>
-              <button type="button" className="mini-action mini-action-relogin account-bulk-session-relogin" onClick={startBulkSessionRelogin} disabled={!selectedSessionReloginAccounts.length || accountsLoading || accountsBulkDeleting || accountsBulkScheduling || accountsBulkSessionRelogin || accountSubmitting}><UserPlus size={13} />{accountsBulkSessionRelogin ? "Đang xếp..." : "Login Dola"}</button>
-              <button type="button" className="mini-action account-bulk-schedule-on" onClick={enableSelectedAccountScheduling} disabled={!selectedAccountNames.length || accountsLoading || accountsBulkDeleting || accountsBulkScheduling}><Play size={13} />{accountsBulkScheduling ? "Đang cập nhật..." : "Bật điều phối"}</button>
-              <button type="button" className="mini-action account-bulk-schedule-off" onClick={disableSelectedAccountScheduling} disabled={!selectedAccountNames.length || accountsLoading || accountsBulkDeleting || accountsBulkScheduling}><PowerOff size={13} />{accountsBulkScheduling ? "Đang cập nhật..." : "Tắt điều phối"}</button>
-              <button type="button" className="mini-action account-bulk-muse-on" onClick={enableSelectedMuseProfiles} disabled={!selectedAccountNames.length || accountsLoading || accountsMuseUpdating}><Sparkles size={13} />{accountsMuseUpdating ? "Đang cập nhật Muse..." : "Bật Muse"}</button>
-              <button type="button" className="mini-action account-bulk-muse-off" onClick={disableSelectedMuseProfiles} disabled={!selectedAccountNames.length || accountsLoading || accountsMuseUpdating}><PowerOff size={13} />Tắt Muse</button>
-              <button type="button" className="mini-action account-bulk-muse-login" onClick={startBulkMuseLogin} disabled={!selectedMuseLoginAccounts.length || accountsLoading || accountsBulkMuseLogin || accountsBulkDeleting || accountsBulkScheduling || accountsBulkSessionRelogin || accountSubmitting}><Mail size={13} />{accountsBulkMuseLogin ? "Đang xếp Muse..." : selectedMuseLoginAccounts.length ? "Đăng nhập Muse " + selectedMuseLoginAccounts.length : "Đăng nhập Muse"}</button>
-              <button type="button" className="mini-action mini-action-danger account-bulk-delete" onClick={deleteSelectedAccounts} disabled={!selectedAccountNames.length || accountsLoading || accountsBulkDeleting || accountsBulkScheduling}><Trash2 size={13} />{accountsBulkDeleting ? "Đang xoá..." : "Xoá đã chọn"}</button>
+              <button type="button" className="mini-action account-bulk-muse-on" onClick={enableSelectedMuseProfiles} disabled={!selectedAccountNames.length || initialAccountsLoading || accountsMuseUpdating}><Sparkles size={13} />{accountsMuseUpdating ? "Đang cập nhật Muse..." : "Bật Muse"}</button>
+              <button type="button" className="mini-action account-bulk-muse-off" onClick={disableSelectedMuseProfiles} disabled={!selectedAccountNames.length || initialAccountsLoading || accountsMuseUpdating}><PowerOff size={13} />Tắt Muse</button>
+              <button type="button" className="mini-action account-bulk-muse-login" onClick={startBulkMuseLogin} disabled={!selectedMuseLoginAccounts.length || initialAccountsLoading || accountsBulkMuseLogin || accountsBulkDeleting || accountsBulkScheduling || accountsBulkSessionRelogin || accountSubmitting}><Mail size={13} />{accountsBulkMuseLogin ? "Đang xếp Muse..." : selectedMuseLoginAccounts.length ? "Đăng nhập Muse " + selectedMuseLoginAccounts.length : "Đăng nhập Muse"}</button>
+              <button type="button" className="mini-action mini-action-danger account-bulk-delete" onClick={deleteSelectedAccounts} disabled={!selectedAccountNames.length || initialAccountsLoading || accountsBulkDeleting || accountsBulkScheduling}><Trash2 size={13} />{accountsBulkDeleting ? "Đang xoá..." : "Xoá đã chọn"}</button>
             </div>
-            {accountsLoading && !accounts.length ? <div className="account-empty"><LoaderCircle size={20} className="spin" /><span>Đang đọc danh sách từ Gateway...</span></div> : filteredAccounts.length ? (
-              <div className="account-table-wrap"><table className="account-table"><thead><tr><th className="account-select-column">Chọn</th><th>Tài khoản</th><th>Trạng thái</th><th>Lượt nội bộ hôm nay</th><th>Proxy</th><th>Điều phối</th><th>Muse</th><th>Flow</th><th /></tr></thead><tbody>{filteredAccounts.map((account) => {
+            {initialAccountsLoading ? <div className="account-empty"><LoaderCircle size={20} className="spin" /><span>Đang đọc danh sách từ Gateway...</span></div> : filteredAccounts.length ? (
+              <>
+              <div className="account-table-wrap"><table className="account-table"><thead><tr><th className="account-select-column">Chọn</th><th>Tài khoản</th><th>Trạng thái</th><th>Proxy</th><th>Muse</th><th>Flow</th><th /></tr></thead><tbody>{pagedAccounts.map((account) => {
                 const meta = accountStatus(account);
                 const job = accountJobs[account.name];
                 const loginBusy = job?.status === "queued" || job?.status === "running";
@@ -7257,7 +7024,7 @@ export default function StudioShell() {
                 const profileOpen = Boolean(openProfiles[account.name]);
                 const profileActionBusy = accountProfileActionName === account.name;
                 const sessionReloginBusy = accountSessionReloginName === account.name;
-                const accountLocked = loginBusy || accountsLoading || accountsBulkDeleting || accountsBulkScheduling || accountsBulkMuseLogin || accountsBulkSessionRelogin || proxyDistributing || verifying || profileActionBusy || sessionReloginBusy || profileOpen || account.busy;
+                const accountLocked = loginBusy || accountsBulkDeleting || accountsBulkScheduling || accountsBulkMuseLogin || accountsBulkSessionRelogin || proxyDistributing || verifying || profileActionBusy || sessionReloginBusy || profileOpen || account.busy;
                 const museLoginJob = job?.kind === "muse-login" ? job : null;
                 const museLoginStatus = museLoginJob?.status === "queued"
                   ? "Đang chờ đăng nhập"
@@ -7272,28 +7039,12 @@ export default function StudioShell() {
                           : account.muse_login_ok === false
                             ? "Chưa đăng nhập"
                             : "Chưa xác minh";
-                const sessionReloginAllowed = account.login_ok !== 1 || account.cooldown_reason === "risk_control";
-                const temporarilyPaused = Boolean(account.cooling || account.rate_limited);
-                const automaticPauseReason = accountAutomaticPauseReason(account);
-                const effectivelyScheduled = accountEffectivelyScheduled(account);
-                const hardPaused = accountCannotBeManuallyEnabled(account);
-                const scheduleTitle = temporarilyPaused
-                  ? "Điều phối tạm dừng do " + (account.cooling
-                    ? (account.cooldown_reason === "provider_busy" ? "Dola quá tải" : "risk-control")
-                    : "rate-limit") + "; bật lại chỉ sau khi tự kiểm tra thành công."
-                  : hardPaused
-                    ? automaticPauseReason + ". Điều phối sẽ tự khôi phục khi trạng thái được gỡ."
-                    : account.credit_stale
-                      ? "Cache credit cũ không tự tắt điều phối; profile vẫn có thể được chọn."
-                      : "Bật/tắt điều phối thủ công";
                 return (
                   <tr key={account.name}>
-                    <td className="account-select-column"><input className="account-checkbox" type="checkbox" checked={selectedAccountNames.includes(account.name)} onChange={(event) => toggleAccountSelection(account.name, event.target.checked)} disabled={accountLocked} aria-label={"Chọn tài khoản " + (account.email || account.name)} /></td>
+                    <td className="account-select-column"><input className="account-checkbox" type="checkbox" checked={selectedAccountSet.has(account.name)} onChange={(event) => toggleAccountSelection(account.name, event.target.checked)} disabled={accountLocked} aria-label={"Chọn tài khoản " + (account.email || account.name)} /></td>
                     <td><div className="account-identity"><span className="account-avatar"><UsersRound size={14} /></span><div><strong>{account.email || account.name}</strong><small>{account.google_email ? "Gmail trong profile: " + account.google_email : account.email ? "Chưa đọc được identity Gmail trong profile" : "Chưa có email"}</small><small>{account.credentials_saved ? "Đã lưu thông tin đăng nhập mã hoá" : account.email ? "Chỉ có session trình duyệt đã lưu" : "Chưa có email"}</small>{job?.status === "failed" && job.error ? <em>{truncate(job.error, 54)}</em> : null}</div></div></td>
-                    <td><span className={"account-status account-status-" + meta.tone}><span />{meta.label}</span>{account.rate_limited ? <small className="account-status-note account-rate-limit-note">Hết rate limit: {formatProviderCreditDateTime(account.rate_limited_until)}</small> : account.cooling && account.cooldown_reason === "provider_busy" ? <small className="account-status-note">Tự thử lại: {formatProviderCreditDateTime(account.cooldown_until)}</small> : null}</td>
-                    <td><strong className="quota-number">{account.used_today || 0}/{account.limit || 10}</strong><small className="quota-note" title={creditBalanceDetails(account)}>{creditBalanceSummary(account)}</small></td>
-                    <td><select className="account-proxy-select" value={account.proxy_id || ""} onChange={(event) => setAccountProxy(account.name, event.target.value)} disabled={proxyAssigning || loginBusy} aria-label={"Chọn proxy cho " + (account.email || account.name)}><option value="">Mặc định</option>{proxies.filter((proxy) => proxy.enabled).map((proxy) => <option value={proxy.id} key={proxy.id}>{proxy.name} · {proxy.source === "proxyfb" ? "ProxyFB API" : proxy.mode}</option>)}</select><small className="account-proxy-note">{account.proxy_id ? account.proxy_status : "DOLA_PROXY"}</small></td>
-                    <td><label className="switch-control" title={scheduleTitle}><input type="checkbox" checked={effectivelyScheduled} disabled={accountLocked || hardPaused} onChange={(event) => setAccountScheduling(account.name, event.target.checked)} aria-label={"Điều phối " + (account.email || account.name) + (automaticPauseReason ? "; tạm dừng: " + automaticPauseReason : "")} /><span /></label></td>
+                    <td><span className={"account-status account-status-" + meta.tone}><span />{meta.label}</span></td>
+                    <td><select className="account-proxy-select" value={account.proxy_id || ""} onChange={(event) => setAccountProxy(account.name, event.target.value)} disabled={proxyAssigning || loginBusy} aria-label={"Chọn proxy cho " + (account.email || account.name)}><option value="">Mặc định</option>{enabledProxies.map((proxy) => <option value={proxy.id} key={proxy.id}>{proxy.name} · {proxy.source === "proxyfb" ? "ProxyFB API" : proxy.mode}</option>)}</select><small className="account-proxy-note">{account.proxy_id ? account.proxy_status : "DOLA_PROXY"}</small></td>
                     <td>
                       <label className="switch-control account-muse-switch" title={account.muse_enabled === false ? (account.muse_disabled_reason || "Profile không nhận batch Muse") : "Profile được Gateway chọn cho batch Muse"}>
                         <input type="checkbox" checked={account.muse_enabled !== false} disabled={accountLocked || accountsMuseUpdating} onChange={(event) => setAccountMuseEnabled(account.name, event.target.checked)} aria-label={"Dùng cho Muse: " + (account.email || account.name)} />
@@ -7303,7 +7054,15 @@ export default function StudioShell() {
                         {museLoginStatus}
                         {museLoginJob?.status === "running" ? <button type="button" className="account-muse-stop" disabled={accountProfileActionName === account.name} onClick={() => pauseProfileSync(account.name, "login")}>{accountProfileActionName === account.name ? "Đang dừng" : "Dừng"}</button> : null}
                       </small>
-                      {account.muse_video_enabled === false ? (
+                      {account.muse_weekly_until > 0 ? (
+                        <small className="account-muse-video-status account-muse-video-blocked" title={account.muse_video_error}>
+                          Hết lượt video tuần · chờ đến {new Date(account.muse_weekly_until * 1000).toLocaleString("vi-VN")}
+                        </small>
+                      ) : account.muse_video_cooldown_until > 0 ? (
+                        <small className="account-muse-video-status account-muse-video-blocked" title={account.muse_video_error}>
+                          Hết lượt video · chờ đến {new Date(account.muse_video_cooldown_until * 1000).toLocaleString("vi-VN")}
+                        </small>
+                      ) : account.muse_video_enabled === false ? (
                         <small className="account-muse-video-status account-muse-video-blocked" title={account.muse_video_error || "Muse đã từ chối tạo video trên profile này."}>
                           Video bị Muse chặn · <button type="button" className="account-muse-video-reset" disabled={accountLocked || accountsMuseUpdating} onClick={() => setAccountMuseVideoEnabled(account.name, true)}>Bật lại</button>
                         </small>
@@ -7334,15 +7093,26 @@ export default function StudioShell() {
                               : "Flow chưa xác minh"}
                       </small>
                     </td>
-                    <td><div className="account-actions">{sessionReloginAllowed ? <button type="button" className="mini-action mini-action-relogin" onClick={() => reloginAccountWithGmail(account.name)} disabled={accountLocked} title="Mở đúng profile, vào dola.com và đăng nhập bằng Gmail đang có">{sessionReloginBusy ? "Đang xếp..." : "Login Dola"}</button> : null}<button type="button" className="mini-action" onClick={() => verifyAccount(account.name)} disabled={accountLocked}>{verifying ? "Đang kiểm tra..." : "Kiểm tra"}</button><button type="button" className="mini-action mini-action-profile" onClick={() => profileOpen ? closeAccountProfile(account.name) : openAccountProfile(account.name)} disabled={loginBusy || accountsBulkDeleting || accountsBulkScheduling || accountsBulkSessionRelogin || verifying || profileActionBusy || sessionReloginBusy}>{profileActionBusy ? (profileOpen ? "Đang đóng..." : "Đang mở...") : profileOpen ? "Đóng profile" : "Mở profile"}</button><button type="button" className="mini-action mini-action-danger" onClick={() => deleteAccount(account.name, account.email || account.name)} disabled={accountLocked}>Xóa</button></div></td>
+                    <td><div className="account-actions"><button type="button" className="mini-action mini-action-profile" onClick={() => profileOpen ? closeAccountProfile(account.name) : openAccountProfile(account.name)} disabled={loginBusy || accountsBulkDeleting || accountsBulkScheduling || accountsBulkSessionRelogin || verifying || profileActionBusy || sessionReloginBusy}>{profileActionBusy ? (profileOpen ? "Đang đóng..." : "Đang mở...") : profileOpen ? "Đóng profile" : "Mở profile"}</button><button type="button" className="mini-action mini-action-danger" onClick={() => deleteAccount(account.name, account.email || account.name)} disabled={accountLocked}>Xóa</button></div></td>
                   </tr>
                 );
               })}</tbody></table></div>
+              {filteredAccounts.length > ACCOUNTS_PAGE_SIZE ? (
+                <div className="queue-pagination account-pagination" aria-label="Phân trang danh sách tài khoản">
+                  <span>Hiển thị {accountPageStart}–{accountPageEnd}/{filteredAccounts.length} tài khoản · {ACCOUNTS_PAGE_SIZE}/trang</span>
+                  <div className="queue-pagination-controls">
+                    <button type="button" className="button button-secondary" onClick={() => setAccountPage((current) => Math.max(1, current - 1))} disabled={activeAccountPage <= 1}>Trước</button>
+                    <strong>Trang {activeAccountPage}/{accountPageCount}</strong>
+                    <button type="button" className="button button-secondary" onClick={() => setAccountPage((current) => Math.min(accountPageCount, current + 1))} disabled={activeAccountPage >= accountPageCount}>Sau</button>
+                  </div>
+                </div>
+              ) : null}
+              </>
             ) : accounts.length ? <div className="account-empty"><div className="empty-icon"><UsersRound size={23} /></div><h3>Không có tài khoản phù hợp</h3><p>Không có tài khoản nào trong nhóm trạng thái đang lọc.</p></div> : <div className="account-empty"><div className="empty-icon"><UsersRound size={23} /></div><h3>Chưa có tài khoản nào</h3><p>Nhập danh sách email Google ở khung bên trái để Gateway tạo các session đầu tiên.</p></div>}
           </div>
         </div>
 
-        <div className="account-help-card"><div className="account-help-icon"><ShieldCheck size={19} /></div><div><strong>Luồng đăng nhập hoạt động như thế nào?</strong><p>Profile dùng chung Chromium nhưng trạng thái Dola, Muse và Flow độc lập. Khi bật Điều phối, Gateway xác minh Dola trước khi cho profile nhận render; khi bật Muse, Gateway xác minh Muse trước khi thêm profile vào pool Muse. Flow chỉ nhận job sau khi Gateway xác minh session Google Flow; mở profile, đăng nhập Flow rồi đóng profile để đồng bộ. Job Flow yêu cầu chọn đúng profile sở hữu dự án. Lỗi của một dịch vụ không làm tắt dịch vụ kia.</p></div><a href={gateway?.localUrl || "http://127.0.0.1:8200"} target="_blank" rel="noreferrer" className="button button-secondary">Mở Gateway local <ExternalLink size={14} /></a></div>
+        <div className="account-help-card"><div className="account-help-icon"><ShieldCheck size={19} /></div><div><strong>Phiên đăng nhập Muse và Flow</strong><p>Hai dịch vụ được kiểm tra độc lập. Profile Muse mới chỉ nhận tác vụ sau khi đăng nhập thành công.</p></div></div>
       </section>
     );
   }
@@ -7375,10 +7145,10 @@ export default function StudioShell() {
           <div className="auth-intro">
             <div className="eyebrow">DOLA STUDIO · SEEDANCE</div>
             <h1>{isRegister ? "Bắt đầu tạo video." : "Đăng nhập vào workspace."}</h1>
-            <p>Gửi prompt Seedance hàng loạt, theo dõi hàng đợi và quản lý media trong một workspace dùng chung tài khoản MaiVideo.</p>
+            <p>Tạo ảnh và video bằng Muse và Google Flow, theo dõi hàng đợi và quản lý media trong một workspace dùng chung tài khoản MaiVideo.</p>
             <div className="auth-points">
               <span><ShieldCheck size={16} /> Phiên được xác thực bởi MaiVideo</span>
-              <span><Layers3 size={16} /> Dola Gateway tạo video qua chat Pro · 15s</span>
+              <span><Layers3 size={16} /> Tạo ảnh và video với Muse và Google Flow</span>
               <span><CheckCircle2 size={16} /> Mỗi tài khoản một workspace</span>
             </div>
           </div>
@@ -7451,7 +7221,7 @@ export default function StudioShell() {
           {renderNotice()}
           {gateway && !serviceLoading && gateway.status !== "online" && activeView !== "services" ? <div className="gateway-alert"><div className="gateway-alert-icon"><CircleAlert size={17} /></div><div><strong>Dola Gateway chưa kết nối</strong><span>Dashboard đã sẵn sàng. Hãy chạy gateway ở cổng 8200 để gửi video thật.</span></div><button onClick={() => selectView("services")}>Kiểm tra kết nối <ArrowUpRight size={14} /></button></div> : null}
           {activeView === "overview" ? renderOverview() : null}
-          {activeView === "batch" && videoProvider !== "muse" ? <><div className="page-intro"><div><div className="panel-kicker">VIDEO STUDIO</div><h1>Tạo video</h1></div><div className="intro-badge"><Zap size={15} fill="currentColor" /> {sourceLabel} · {videoProvider === "flow" ? flowVideoDuration : duration}s</div></div>{renderComposer()}</> : null}
+          {activeView === "batch" && videoProvider === "flow" ? <><div className="page-intro"><div><div className="panel-kicker">VIDEO STUDIO</div><h1>Tạo video</h1></div><div className="intro-badge"><Zap size={15} fill="currentColor" /> {sourceLabel} · {videoProvider === "flow" ? flowVideoDuration : duration}s</div></div>{renderComposer()}</> : null}
           {activeView === "muse-image" || activeView === "muse-video" || (activeView === "batch" && videoProvider === "muse") ? (
             <MuseBatchStudio
               adminKey={accountAdminKey}

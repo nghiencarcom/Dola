@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
 import { gatewayAdminHeaders, gatewayEndpoint } from "@/lib/config";
 import { resolveTaskAccess, taskAccessErrorResponse, taskOwnerHeaders } from "@/lib/task-access";
-import { settlePendingImageCredits } from "@/lib/image-credit-settlement";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -34,19 +33,10 @@ export async function GET(request) {
         { status: response.status },
       );
     }
-    const imageCreditsSettled = await settlePendingImageCredits(request, access);
-    payload.image_credits_settled = imageCreditsSettled;
     if (Array.isArray(payload.jobs)) {
       payload.jobs = payload.jobs.map((job) => {
         if (!job?.billing) return job;
-        const safeJob = {
-          ...job,
-          image_credit: {
-            status: job.billing.status || "reserved",
-            units: Math.max(1, Number(job.billing.quantity) || 1),
-            chargeable: job.billing.chargeable !== false,
-          },
-        };
+        const safeJob = { ...job };
         delete safeJob.billing;
         return safeJob;
       });

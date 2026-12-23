@@ -13,6 +13,7 @@ import server
 from muse_batch import (
     MuseBatchStore,
     MuseVideoDailyLimitError,
+    MuseVideoWeeklyLimitError,
     _muse_video_refusal_kind,
     _latest_turn_response,
     MusePromptRefusalError,
@@ -64,6 +65,223 @@ class MuseConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(row["failure_code"], "MUSE_PROFILE_DISCONNECTED" if should_disable else None)
                 finally:
                     store._conn.close()
+
+    async def test_terminal_video_errors_do_not_resubmit_or_rotate_profile(self):
+        for error, code in (
+            (server.MuseSubmissionUncertainError("No confirmation"), "MUSE_SUBMISSION_UNCONFIRMED"),
+        ):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as directory:
+                store = MuseBatchStore(str(Path(directory) / "muse.db"))
+                self.addCleanup(store._conn.close)
+                store.create_many([{
+                    "id": "boat", "batch_id": "boats", "account": "profile-check",
+                    "account_email": "test@example.com", "media_type": "video",
+                    "prompt": "Paper boat", "duration": 5, "ratio": "16:9",
+                }])
+                factory = SimpleNamespace(start=AsyncMock(return_value=SimpleNamespace(stop=AsyncMock())))
+                context = SimpleNamespace(close=AsyncMock())
+                page = SimpleNamespace(url="https://muse.ai/thread/new")
+
+                async def generate(*args, **kwargs):
+                    kwargs["on_prompt_submitting"]("Paper boat", page.url)
+                    raise error
+
+                with (
+                    patch.object(server, "muse_batch_store", store),
+                    patch.object(server.pool, "list_accounts", return_value=[{"name": "profile-check"}]),
+                    patch.object(server, "_muse_profile_is_eligible", return_value=True),
+                    patch.object(server.pool, "account_lock", return_value=asyncio.Lock()),
+                    patch.object(server.pool, "proxy_for_account", return_value=None),
+                    patch.object(server, "async_playwright", return_value=factory),
+                    patch.object(server, "launch_account_context", new=AsyncMock(return_value=context)),
+                    patch.object(server, "_prepare_muse_profile_page", new=AsyncMock(return_value=page)),
+                    patch.object(server, "_minimize_render_window", new=AsyncMock()),
+                    patch.object(server, "generate_muse_media", new=AsyncMock(side_effect=generate)) as render,
+                    patch.object(server, "_schedule_muse_batch") as schedule,
+                    patch.dict(server.OPEN_PROFILE_SESSIONS, {}, clear=True),
+                    patch.dict(server.MUSE_PROFILE_LOCKS, {}, clear=True),
+                    patch.object(server, "MUSE_GENERATION_SEMAPHORE", asyncio.Semaphore(1)),
+                ):
+                    await server._run_muse_batch("boats", "profile-check", ["boat"])
+                render.assert_awaited_once()
+                schedule.assert_not_called()
+                row = store.get("boat")
+                self.assertEqual((row["status"], row["failure_code"]), ("failed", code))
+
+    async def test_video_safety_block_retries_once_on_alternate_profile_and_sanitizes_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = MuseBatchStore(str(Path(directory) / "muse.db"))
+            self.addCleanup(store._conn.close)
+            store.create_many([{
+                "id": "safety-retry",
+                "batch_id": "safety-batch",
+                "account": "profile-a",
+                "account_email": "a@example.com",
+                "media_type": "video",
+                "prompt": "Dramatic blood splatter action scene",
+                "duration": 5,
+                "ratio": "9:16",
+            }])
+            factory = SimpleNamespace(start=AsyncMock(return_value=SimpleNamespace(stop=AsyncMock())))
+            context = SimpleNamespace(close=AsyncMock())
+            page = SimpleNamespace(url="https://muse.ai/thread/new")
+
+            async def generate(*args, **kwargs):
+                kwargs["on_prompt_submitting"]("Dramatic blood splatter action scene", page.url)
+                raise server.MuseVideoSafetyBlockError(response_excerpt="Blocked by safety filter")
+
+            with (
+                patch.object(server, "muse_batch_store", store),
+                patch.object(server.pool, "list_accounts", return_value=[
+                    {"name": "profile-a"},
+                    {"name": "profile-b"},
+                ]),
+                patch.object(server, "_muse_profile_is_eligible", return_value=True),
+                patch.object(server, "_select_muse_profile", return_value=("profile-b", {"name": "profile-b"}, "b@example.com")),
+                patch.object(server.pool, "account_lock", return_value=asyncio.Lock()),
+                patch.object(server.pool, "proxy_for_account", return_value=None),
+                patch.object(server, "async_playwright", return_value=factory),
+                patch.object(server, "launch_account_context", new=AsyncMock(return_value=context)),
+                patch.object(server, "_prepare_muse_profile_page", new=AsyncMock(return_value=page)),
+                patch.object(server, "_minimize_render_window", new=AsyncMock()),
+                patch.object(server, "generate_muse_media", new=AsyncMock(side_effect=generate)) as render,
+                patch.object(server, "_schedule_muse_batch") as schedule,
+                patch.dict(server.OPEN_PROFILE_SESSIONS, {}, clear=True),
+                patch.dict(server.MUSE_PROFILE_LOCKS, {}, clear=True),
+                patch.object(server, "MUSE_GENERATION_SEMAPHORE", asyncio.Semaphore(1)),
+            ):
+                await server._run_muse_batch("safety-batch", "profile-a", ["safety-retry"])
+
+            render.assert_awaited_once()
+            schedule.assert_called_once_with("safety-batch")
+            row = store.get("safety-retry")
+            self.assertEqual(row["status"], "queued")
+            self.assertEqual(row["account"], "profile-b")
+            self.assertEqual(row["prompt_refusal_retry_count"], 1)
+            self.assertNotIn("blood splatter", row["prompt"].lower())
+            self.assertIn("red cinematic lighting", row["prompt"].lower())
+
+            with (
+                patch.object(server, "muse_batch_store", store),
+                patch.object(server.pool, "list_accounts", return_value=[
+                    {"name": "profile-a"},
+                    {"name": "profile-b"},
+                ]),
+                patch.object(server, "_muse_profile_is_eligible", return_value=True),
+                patch.object(server.pool, "account_lock", return_value=asyncio.Lock()),
+                patch.object(server.pool, "proxy_for_account", return_value=None),
+                patch.object(server, "async_playwright", return_value=factory),
+                patch.object(server, "launch_account_context", new=AsyncMock(return_value=context)),
+                patch.object(server, "_prepare_muse_profile_page", new=AsyncMock(return_value=page)),
+                patch.object(server, "_minimize_render_window", new=AsyncMock()),
+                patch.object(server, "generate_muse_media", new=AsyncMock(side_effect=generate)) as render_second,
+                patch.object(server, "_schedule_muse_batch") as schedule_second,
+                patch.dict(server.OPEN_PROFILE_SESSIONS, {}, clear=True),
+                patch.dict(server.MUSE_PROFILE_LOCKS, {}, clear=True),
+                patch.object(server, "MUSE_GENERATION_SEMAPHORE", asyncio.Semaphore(1)),
+            ):
+                await server._run_muse_batch("safety-batch", "profile-b", ["safety-retry"])
+
+            render_second.assert_awaited_once()
+            schedule_second.assert_not_called()
+            failed = store.get("safety-retry")
+            self.assertEqual(failed["status"], "failed")
+            self.assertEqual(failed["failure_code"], "MUSE_VIDEO_SAFETY_BLOCKED")
+            self.assertIn("Blocked by safety filter", failed["error"])
+
+    async def test_video_stalled_artifact_retries_once_on_alternate_profile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = MuseBatchStore(str(Path(directory) / "muse.db"))
+            self.addCleanup(store._conn.close)
+            store.create_many([{
+                "id": "stalled-video",
+                "batch_id": "stalled-batch",
+                "account": "profile-a",
+                "account_email": "a@example.com",
+                "media_type": "video",
+                "prompt": "A calm ocean wave",
+                "duration": 8,
+                "ratio": "9:16",
+            }])
+            factory = SimpleNamespace(start=AsyncMock(return_value=SimpleNamespace(stop=AsyncMock())))
+            context = SimpleNamespace(close=AsyncMock())
+            page = SimpleNamespace(url="https://muse.ai/thread/new")
+
+            async def generate(*args, **kwargs):
+                kwargs["on_prompt_submitting"]("A calm ocean wave", page.url)
+                kwargs["on_conversation_url"]("https://muse.ai/thread/11111111-1111-1111-1111-111111111111")
+                kwargs["on_artifact_selected"]("Open animated video final-9x16-8s.mp4")
+                raise server.MuseVideoArtifactStalledError()
+
+            with (
+                patch.object(server, "muse_batch_store", store),
+                patch.object(server.pool, "list_accounts", return_value=[
+                    {"name": "profile-a"},
+                    {"name": "profile-b"},
+                ]),
+                patch.object(server, "_muse_profile_is_eligible", return_value=True),
+                patch.object(server, "_select_muse_profile", return_value=("profile-b", {"name": "profile-b"}, "b@example.com")),
+                patch.object(server.pool, "account_lock", return_value=asyncio.Lock()),
+                patch.object(server.pool, "proxy_for_account", return_value=None),
+                patch.object(server, "async_playwright", return_value=factory),
+                patch.object(server, "launch_account_context", new=AsyncMock(return_value=context)),
+                patch.object(server, "_prepare_muse_profile_page", new=AsyncMock(return_value=page)),
+                patch.object(server, "_minimize_render_window", new=AsyncMock()),
+                patch.object(server, "generate_muse_media", new=AsyncMock(side_effect=generate)) as render,
+                patch.object(server, "_schedule_muse_batch") as schedule,
+                patch.dict(server.OPEN_PROFILE_SESSIONS, {}, clear=True),
+                patch.dict(server.MUSE_PROFILE_LOCKS, {}, clear=True),
+                patch.object(server, "MUSE_GENERATION_SEMAPHORE", asyncio.Semaphore(1)),
+            ):
+                await server._run_muse_batch("stalled-batch", "profile-a", ["stalled-video"])
+
+            render.assert_awaited_once()
+            schedule.assert_called_once_with("stalled-batch")
+            row = store.get("stalled-video")
+            self.assertEqual(row["status"], "queued")
+            self.assertEqual(row["account"], "profile-b")
+            self.assertIsNone(row["conversation_url"])
+            self.assertIsNone(row["selected_artifact_label"])
+            self.assertEqual(row["automatic_profile_retry_count"], 1)
+
+            with (
+                patch.object(server, "muse_batch_store", store),
+                patch.object(server.pool, "list_accounts", return_value=[
+                    {"name": "profile-a"},
+                    {"name": "profile-b"},
+                ]),
+                patch.object(server, "_muse_profile_is_eligible", return_value=True),
+                patch.object(server.pool, "account_lock", return_value=asyncio.Lock()),
+                patch.object(server.pool, "proxy_for_account", return_value=None),
+                patch.object(server, "async_playwright", return_value=factory),
+                patch.object(server, "launch_account_context", new=AsyncMock(return_value=context)),
+                patch.object(server, "_prepare_muse_profile_page", new=AsyncMock(return_value=page)),
+                patch.object(server, "_minimize_render_window", new=AsyncMock()),
+                patch.object(server, "generate_muse_media", new=AsyncMock(side_effect=generate)) as render_second,
+                patch.object(server, "_schedule_muse_batch") as schedule_second,
+                patch.dict(server.OPEN_PROFILE_SESSIONS, {}, clear=True),
+                patch.dict(server.MUSE_PROFILE_LOCKS, {}, clear=True),
+                patch.object(server, "MUSE_GENERATION_SEMAPHORE", asyncio.Semaphore(1)),
+            ):
+                await server._run_muse_batch("stalled-batch", "profile-b", ["stalled-video"])
+
+            render_second.assert_awaited_once()
+            schedule_second.assert_not_called()
+            failed = store.get("stalled-video")
+            self.assertEqual(failed["status"], "failed")
+            self.assertEqual(failed["failure_code"], "MUSE_VIDEO_DOWNLOAD_FAILED")
+
+    async def test_saved_video_download_cannot_trigger_a_new_generation(self):
+        with patch.object(server, "generate_muse_media", new=AsyncMock(
+            side_effect=MusePromptRefusalError("Not available")
+        )) as generate:
+            with self.assertRaises(server.MuseGenerationError) as caught:
+                await server._retrieve_muse_result(
+                    object(), media_type="video", resume_only=True,
+                    selected_artifact_label="Open animated video result.mp4",
+                )
+            self.assertEqual(caught.exception.failure_code, "MUSE_VIDEO_DOWNLOAD_FAILED")
+            generate.assert_awaited_once()
 
     async def test_queue_wake_does_not_rebalance_other_profiles(self):
         with (
@@ -243,9 +461,9 @@ class MuseConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(task_key, server.MUSE_BATCH_WORKER_CRASH_COUNTS)
         server.MUSE_BATCH_TASKS.clear()
 
-    async def test_profile_lock_serializes_jobs_and_global_limit_caps_workers_at_20(self):
+    async def test_profile_lock_serializes_jobs_and_global_limit_caps_workers_at_30(self):
         release_workers = asyncio.Event()
-        twenty_started = asyncio.Event()
+        thirty_started = asyncio.Event()
         active = 0
         peak_active = 0
         active_by_profile = {}
@@ -261,21 +479,21 @@ class MuseConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                     peak_by_profile.get(profile_name, 0),
                     active_by_profile[profile_name],
                 )
-                if active == 20:
-                    twenty_started.set()
+                if active == 30:
+                    thirty_started.set()
                 await release_workers.wait()
                 active -= 1
                 active_by_profile[profile_name] -= 1
 
         shared_lock = asyncio.Lock()
         jobs = [("shared-profile", shared_lock), ("shared-profile", shared_lock)]
-        jobs.extend((f"profile-{index}", asyncio.Lock()) for index in range(22))
-        with patch.object(server, "MUSE_GENERATION_SEMAPHORE", asyncio.Semaphore(20)):
+        jobs.extend((f"profile-{index}", asyncio.Lock()) for index in range(32))
+        with patch.object(server, "MUSE_GENERATION_SEMAPHORE", asyncio.Semaphore(30)):
             tasks = [asyncio.create_task(worker(name, lock)) for name, lock in jobs]
             try:
-                await asyncio.wait_for(twenty_started.wait(), timeout=2)
-                self.assertEqual(active, 20)
-                self.assertLessEqual(peak_active, 20)
+                await asyncio.wait_for(thirty_started.wait(), timeout=2)
+                self.assertEqual(active, 30)
+                self.assertLessEqual(peak_active, 30)
                 self.assertEqual(peak_by_profile.get("shared-profile"), 1)
             finally:
                 release_workers.set()
@@ -815,6 +1033,85 @@ class MuseConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(retried["submitted_prompt"])
                 self.assertIsNone(retried["conversation_url"])
                 self.assertEqual(retried["reference_images"], ["https://media.example/ref.png"])
+            finally:
+                store._conn.close()
+
+    async def test_login_required_marks_profile_logged_out_and_rotates_unsent_task(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = MuseBatchStore(str(Path(temp_dir) / "muse.db"))
+            try:
+                store.create_many([{
+                    "id": "muse-login-rotate",
+                    "batch_id": "batch-login-rotate",
+                    "account": "profile-a",
+                    "account_email": "a@example.com",
+                    "media_type": "video",
+                    "prompt": "A test video",
+                    "duration": 10,
+                    "ratio": "9:16",
+                    "assignment_mode": "auto",
+                }])
+                accounts = [
+                    {
+                        "name": "profile-a",
+                        "google_email": "a@example.com",
+                        "muse_enabled": True,
+                        "muse_login_ok": True,
+                        "muse_video_enabled": True,
+                        "busy": False,
+                    },
+                    {
+                        "name": "profile-b",
+                        "google_email": "b@example.com",
+                        "muse_enabled": True,
+                        "muse_login_ok": True,
+                        "muse_video_enabled": True,
+                        "busy": False,
+                    },
+                ]
+                set_login_calls = []
+
+                def fake_set_login(name, ok):
+                    set_login_calls.append((name, ok))
+                    for acc in accounts:
+                        if acc["name"] == name:
+                            acc["muse_login_ok"] = ok
+
+                async def fake_generate(*_args, **_kwargs):
+                    raise server.MuseLoginRequiredError("Session expired")
+
+                from unittest.mock import MagicMock
+                fake_context = MagicMock()
+                fake_context.close = AsyncMock()
+                fake_pw = MagicMock()
+                fake_pw.stop = AsyncMock()
+                fake_pw_cm = MagicMock()
+                fake_pw_cm.start = AsyncMock(return_value=fake_pw)
+                scheduled = []
+                with (
+                    patch.object(server, "muse_batch_store", store),
+                    patch.object(server.pool, "list_accounts", side_effect=lambda: [dict(a) for a in accounts]),
+                    patch.object(server.pool, "set_muse_login_status", side_effect=fake_set_login),
+                    patch.object(server.pool, "proxy_for_account", return_value=None),
+                    patch.object(server, "async_playwright", return_value=fake_pw_cm),
+                    patch.object(server, "launch_account_context", AsyncMock(return_value=fake_context)),
+                    patch.object(server, "_prepare_muse_profile_page", new=AsyncMock(side_effect=server.MuseLoginRequiredError("Session expired"))),
+                    patch.object(server, "_minimize_render_window", new=AsyncMock()),
+                    patch.object(server, "generate_muse_media", new=AsyncMock()) as render,
+                    patch.object(server, "_schedule_muse_batch", side_effect=lambda bid: scheduled.append(bid)),
+                    patch.dict(server.OPEN_PROFILE_SESSIONS, {}, clear=True),
+                    patch.dict(server.MUSE_PROFILE_LOCKS, {}, clear=True),
+                    patch.object(server, "MUSE_GENERATION_SEMAPHORE", asyncio.Semaphore(1)),
+                ):
+                    await server._run_muse_batch("batch-login-rotate", "profile-a", ["muse-login-rotate"])
+                render.assert_not_awaited()
+
+                self.assertIn(("profile-a", False), set_login_calls)
+                updated = store.get("muse-login-rotate")
+                self.assertEqual(updated["status"], "queued")
+                self.assertEqual(updated["account"], "profile-b")
+                self.assertEqual(updated["automatic_profile_retry_count"], 1)
+                self.assertEqual(scheduled, ["batch-login-rotate"])
             finally:
                 store._conn.close()
 
@@ -1538,6 +1835,21 @@ class MusePublicApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(Path(original["paths"][0]).is_file())
                 server._clear_task_reference_cache(row["id"])
 
+    async def test_video_refusal_requires_edited_prompt(self):
+        for code in ("MUSE_VIDEO_REFUSED",):
+            row = {"id": "muse_" + "a" * 32, "status": "failed", "failure_code": code}
+            with (
+                patch.object(server, "_admin_auth"),
+                patch.object(server.muse_batch_store, "tasks_by_ids", return_value=[row]),
+                patch.object(server, "_create_admin_muse_batch", new=AsyncMock()) as create,
+                self.assertRaises(server.HTTPException) as caught,
+            ):
+                await server.admin_muse_retry_job(
+                    row["id"], x_admin_key="test", x_dola_owner=None, x_dola_internal_signature=None,
+                )
+            self.assertEqual(caught.exception.status_code, 409)
+            create.assert_not_awaited()
+
     async def test_retry_endpoint_uses_parent_task_reference_cache(self):
         row = {
             "id": "muse_" + "a" * 32,
@@ -1573,7 +1885,7 @@ class MusePublicApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_video_configuration_rejects_unsupported_duration(self):
         with self.assertRaises(HTTPException) as raised:
             await server._normalize_muse_batch_options(
-                "video", 20, "16:9", [], [], "none", "", allow_sketch=False
+                "video", 31, "16:9", [], [], "none", "", allow_sketch=False
             )
         self.assertEqual(raised.exception.status_code, 422)
 
@@ -1582,6 +1894,23 @@ class MusePublicApiTests(unittest.IsolatedAsyncioTestCase):
             "video", 10, "16:9", [], [], "none", "", allow_sketch=False
         )
         self.assertEqual(options["duration"], 10)
+
+    async def test_video_configuration_accepts_any_integer_from_5_to_30_seconds(self):
+        for seconds in range(5, 31):
+            options = await server._normalize_muse_batch_options(
+                "video", seconds, "16:9", [], [], "none", "", allow_sketch=False
+            )
+            self.assertEqual(options["duration"], seconds)
+            req = server.MuseApiGenerationRequest(prompt="test", duration=seconds)
+            self.assertEqual(req.duration, seconds)
+        for invalid in (4, 31):
+            with self.assertRaises(HTTPException) as raised:
+                await server._normalize_muse_batch_options(
+                    "video", invalid, "16:9", [], [], "none", "", allow_sketch=False
+                )
+            self.assertEqual(raised.exception.status_code, 422)
+            with self.assertRaises(Exception):
+                server.MuseApiGenerationRequest(prompt="test", duration=invalid)
 
 
 class MuseAdminGenerationApiTests(unittest.IsolatedAsyncioTestCase):
@@ -1799,13 +2128,21 @@ class MuseBulkDeleteApiTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("với thời lượng 15s", instruction)
 
-    async def test_video_daily_limit_disables_muse_retries_and_reroutes_all_queued_jobs(self):
+    async def test_video_daily_limit_pauses_only_video_and_reroutes_unsent_video(self):
+        await self._exercise_video_quota_retry(weekly=False)
+
+    async def test_weekly_limit_resubmits_same_video_on_another_profile(self):
+        await self._exercise_video_quota_retry(weekly=True)
+
+    async def _exercise_video_quota_retry(self, *, weekly):
         with tempfile.TemporaryDirectory() as directory:
             store = MuseBatchStore(str(Path(directory) / "muse.db"))
             try:
                 store.create_many([
                     {
                         "id": "vid-active",
+                        "assignment_mode": "auto",
+                        "billing_reservation_id": "existing-reservation",
                         "batch_id": "batch-limit",
                         "account": "profile-a",
                         "account_email": "a@example.com",
@@ -1830,7 +2167,7 @@ class MuseBulkDeleteApiTests(unittest.IsolatedAsyncioTestCase):
                         "account": "profile-a",
                         "account_email": "a@example.com",
                         "media_type": "image",
-                        "prompt": "Queued image also moves off profile-a",
+                        "prompt": "Queued image remains on profile-a",
                     },
                 ])
                 accounts = [
@@ -1863,30 +2200,33 @@ class MuseBulkDeleteApiTests(unittest.IsolatedAsyncioTestCase):
                         on_submitting("full instruction", "https://muse.ai/thread/new")
                     if on_submitted:
                         on_submitted("https://muse.ai/thread/limited-thread")
+                    if kwargs["account_email"] == "b@example.com":
+                        return "/videos/muse/vid-active.mp4"
+                    if weekly:
+                        raise MuseVideoWeeklyLimitError("You've reached your weekly video limit.")
                     raise MuseVideoDailyLimitError("tài khoản vẫn đang hết lượt tạo video trong 24 giờ qua")
 
-                def fake_set_muse_enabled(name, enabled, reason=""):
+                def fake_pause(name, until, *, weekly=False):
                     for acc in accounts:
                         if acc["name"] == name:
-                            acc["muse_enabled"] = enabled
-                            acc["muse_disabled_reason"] = reason
+                            acc["muse_video_enabled"] = False
+                            acc["muse_video_cooldown_until"] = until
+                            return until
 
                 with (
                     patch.object(server, "muse_batch_store", store),
                     patch.object(server.pool, "list_accounts", side_effect=lambda: [dict(a) for a in accounts]),
                     patch.object(server.pool, "account_lock", return_value=asyncio.Lock()),
                     patch.object(server.pool, "proxy_for_account", return_value=None),
-                    patch.object(
-                        server.pool,
-                        "set_muse_enabled",
-                        side_effect=fake_set_muse_enabled,
-                    ) as set_muse_enabled,
+                    patch.object(server.pool, "pause_muse_video_until", side_effect=fake_pause) as pause,
+                    patch.object(server.pool, "set_muse_login_status"),
+                    patch.object(server.pool, "set_muse_enabled") as set_muse_enabled,
                     patch.object(server.pool, "set_muse_video_enabled") as set_video_enabled,
                     patch.object(server, "async_playwright", return_value=factory),
                     patch.object(server, "launch_account_context", new=AsyncMock(return_value=context)),
                     patch.object(server, "_minimize_render_window", new=AsyncMock()),
                     patch.object(server, "_prepare_muse_profile_page", new=AsyncMock(return_value=fake_page)),
-                    patch.object(server, "generate_muse_media", new=AsyncMock(side_effect=fake_generate)),
+                    patch.object(server, "generate_muse_media", new=AsyncMock(side_effect=fake_generate)) as generate,
                     patch.object(server, "_schedule_muse_batch") as schedule_batch,
                     patch.dict(server.OPEN_PROFILE_SESSIONS, {}, clear=True),
                     patch.dict(server.MUSE_PROFILE_LOCKS, {}, clear=True),
@@ -1894,14 +2234,30 @@ class MuseBulkDeleteApiTests(unittest.IsolatedAsyncioTestCase):
                 ):
                     await server._run_muse_batch("batch-limit", "profile-a", ["vid-active"])
 
-                set_muse_enabled.assert_called_once()
-                self.assertEqual(set_muse_enabled.call_args.args[:2], ("profile-a", False))
-                self.assertIn("24 giờ qua", set_muse_enabled.call_args.kwargs["reason"])
+                    active = store.get("vid-active")
+                    self.assertEqual(active["status"], "queued")
+                    self.assertIsNone(active["conversation_url"])
+                    self.assertIsNone(active["submitted_prompt"])
+                    self.assertIn("tuần" if weekly else "ngày", active["error"])
+                    self.assertEqual(active["billing_reservation_id"], "existing-reservation")
+                    self.assertEqual(active["account"], "profile-b")
+                    if weekly:
+                        await server._run_muse_batch("batch-limit", "profile-b", ["vid-active"])
+                        self.assertEqual(generate.await_count, 2)
+                        calls = generate.await_args_list
+                        for field in ("task_id", "prompt", "duration", "ratio"):
+                            self.assertEqual(calls[0].kwargs[field], calls[1].kwargs[field])
+                        self.assertFalse(calls[1].kwargs["resume_only"])
+                        self.assertIsNone(calls[1].kwargs["conversation_url"])
+                        self.assertEqual(store.get("vid-active")["status"], "completed")
+                        self.assertEqual(len(store.batch("batch-limit")), 1)
+
+                pause.assert_called_once()
+                self.assertEqual(pause.call_args.kwargs["weekly"], weekly)
+                self.assertEqual(pause.call_args.args[0], "profile-a")
+                set_muse_enabled.assert_not_called()
                 set_video_enabled.assert_not_called()
 
-                active = store.get("vid-active")
-                self.assertEqual(active["status"], "queued")
-                self.assertEqual(active["account"], "profile-b")
                 self.assertEqual(active["automatic_profile_retry_count"], 1)
                 self.assertEqual(active["automatic_profile_tried_accounts"], ["profile-a", "profile-b"])
 
@@ -1911,10 +2267,11 @@ class MuseBulkDeleteApiTests(unittest.IsolatedAsyncioTestCase):
 
                 rerouted_image = store.get("img-queued")
                 self.assertEqual(rerouted_image["status"], "queued")
-                self.assertEqual(rerouted_image["account"], "profile-b")
+                self.assertEqual(rerouted_image["account"], "profile-a")
 
                 scheduled_batches = {call.args[0] for call in schedule_batch.call_args_list}
-                self.assertEqual(scheduled_batches, {"batch-limit", "batch-limit-queued", "batch-image-queued"})
+                expected = {"batch-limit", "batch-limit-queued"}
+                self.assertEqual(scheduled_batches, expected)
             finally:
                 store._conn.close()
 
@@ -1954,22 +2311,17 @@ class MuseBulkDeleteApiTests(unittest.IsolatedAsyncioTestCase):
                         on_submitted("https://muse.ai/thread/limited-only")
                     raise MuseVideoDailyLimitError("đã hết lượt tạo video trong 24 giờ qua")
 
-                def fake_set_muse_enabled(name, enabled, reason=""):
-                    for acc in accounts:
-                        if acc["name"] == name:
-                            acc["muse_enabled"] = enabled
-                            acc["muse_disabled_reason"] = reason
+                def pause_video(name, end, **kwargs):
+                    accounts[0].update(muse_video_enabled=False, muse_video_cooldown_until=end)
+                    return end
 
                 with (
                     patch.object(server, "muse_batch_store", store),
                     patch.object(server.pool, "list_accounts", side_effect=lambda: [dict(a) for a in accounts]),
                     patch.object(server.pool, "account_lock", return_value=asyncio.Lock()),
                     patch.object(server.pool, "proxy_for_account", return_value=None),
-                    patch.object(
-                        server.pool,
-                        "set_muse_enabled",
-                        side_effect=fake_set_muse_enabled,
-                    ) as set_muse_enabled,
+                    patch.object(server.pool, "pause_muse_video_until", side_effect=pause_video) as pause,
+                    patch.object(server.pool, "set_muse_enabled") as set_muse_enabled,
                     patch.object(server.pool, "set_muse_video_enabled") as set_video_enabled,
                     patch.object(server, "async_playwright", return_value=factory),
                     patch.object(server, "launch_account_context", new=AsyncMock(return_value=context)),
@@ -1983,13 +2335,15 @@ class MuseBulkDeleteApiTests(unittest.IsolatedAsyncioTestCase):
                 ):
                     await server._run_muse_batch("batch-only", "profile-a", ["vid-only"])
 
-                set_muse_enabled.assert_called_once()
+                pause.assert_called_once()
+                set_muse_enabled.assert_not_called()
                 set_video_enabled.assert_not_called()
                 schedule_batch.assert_not_called()
                 row = store.get("vid-only")
                 self.assertEqual(row["status"], "failed")
                 self.assertEqual(row["failure_code"], "MUSE_VIDEO_DAILY_LIMIT")
-                self.assertIn("đã được tắt điều phối Muse", row["error"])
+                self.assertEqual(row["error"], server._muse_video_unavailable_message(accounts))
+                self.assertIn("giờ Việt Nam", row["error"])
             finally:
                 store._conn.close()
 

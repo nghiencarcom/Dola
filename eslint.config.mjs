@@ -8,6 +8,7 @@ export default defineConfig([
     ".next-*/**",
     "node_modules/**",
     "dola-render-gateway/**",
-    "next-env.d.ts"
+    "next-env.d.ts",
+    "**/._*"
   ])
 ]);

@@ -111,3 +111,12 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result[0])
         self.assertEqual(page.gotos, 1)
         self.assertEqual(elapsed, 90)
+
+    def test_saved_account_login_screen_is_detected(self):
+        saved_login_text = (
+            "Download apps Muse, AI that gets it done for you "
+            "Log into Muse Samuel Lewis h***@o***.com Log in Use another account Learn more"
+        )
+        self.assertTrue(muse_batch._muse_login_screen_visible(saved_login_text))
+        self.assertTrue(muse_batch._muse_login_screen_visible("Log in or create an account"))
+        self.assertFalse(muse_batch._muse_login_screen_visible("Main chat Side chats Muse Connected"))

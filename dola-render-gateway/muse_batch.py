@@ -10,20 +10,20 @@ import subprocess
 import threading
 import time
 from collections import Counter
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from mimetypes import guess_type
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from prompt_format import ensure_sketch_color_restoration
 
-MUSE_VIDEO_RENDER_TIMEOUT_SEC = 300
+MUSE_VIDEO_RENDER_TIMEOUT_SEC = 600
 MUSE_IMAGE_RENDER_TIMEOUT_SEC = 300
 MUSE_UI_STEP_TIMEOUT_MS = 20_000
 MUSE_NEW_THREAD_LOAD_TIMEOUT_MS = 90_000
 MUSE_NEW_THREAD_NAVIGATION_RETRY_DELAY_MS = 5_000
 MUSE_THREAD_URL_SETTLE_DELAY_MS = 10_000
-MUSE_VIDEO_RESULT_URL_RETRY_LIMIT = 3
-MUSE_VIDEO_RESULT_URL_RETRY_DELAY_MS = 10_000
 try:
     MUSE_REFERENCE_UPLOAD_TIMEOUT_SEC = max(
         60, int(os.getenv("DOLA_MUSE_REFERENCE_UPLOAD_TIMEOUT_SEC", "120"))
@@ -32,7 +32,7 @@ except (TypeError, ValueError):
     MUSE_REFERENCE_UPLOAD_TIMEOUT_SEC = 120
 MUSE_REFERENCE_UPLOAD_TIMEOUT_MS = MUSE_REFERENCE_UPLOAD_TIMEOUT_SEC * 1000
 MUSE_REFERENCE_IMAGE_RETRY_LIMIT = 2
-MUSE_VIDEO_DAILY_LIMIT_RETRY_LIMIT = 5
+MUSE_VIDEO_QUOTA_RETRY_LIMIT = 5
 MUSE_NEW_THREAD_URL = "https://muse.ai/thread/new"
 MUSE_CHAT_SWITCHER_UNAVAILABLE_MESSAGE = (
     "Muse chưa mở được trang tạo cuộc trò chuyện mới; "
@@ -342,14 +342,7 @@ async def _navigate_muse_new_thread_with_deadline(page, task_id: str, attempt: i
                             navigation_error = f"{type(exc).__name__}: {str(exc)[:140]}"
                         continue
                 else:
-                    login_visible = any(
-                        marker in body_text
-                        for marker in (
-                            "log in or create an account",
-                            "sign in to muse",
-                            "continue with google",
-                        )
-                    )
+                    login_visible = _muse_login_screen_visible(body_text)
                     if not login_visible:
                         for index in range(await email_input.count()):
                             try:
@@ -405,6 +398,47 @@ async def _navigate_muse_new_thread_with_deadline(page, task_id: str, attempt: i
     return False, detail
 
 
+def _is_capturable_video_response(
+    status: int,
+    url: str,
+    content_type: str = "",
+    content_length: str | int | None = None,
+) -> bool:
+    """Return True for HTTP 200/206 video responses large enough to be generated clips."""
+    if int(status or 0) not in {200, 206}:
+        return False
+    raw_url = str(url or "").strip()
+    if not raw_url.startswith(("http://", "https://")):
+        return False
+    ctype = str(content_type or "").strip().lower()
+    path = urlparse(raw_url).path.lower()
+    is_video = ctype.startswith("video/") or path.endswith((".mp4", ".webm", ".mov", ".m4v"))
+    if not is_video:
+        return False
+    if content_length is not None and str(content_length).strip() != "":
+        try:
+            if int(str(content_length).strip()) < 250_000:
+                return False
+        except (TypeError, ValueError):
+            pass
+    return True
+
+
+def _muse_login_screen_visible(body_text: str) -> bool:
+    """Detect both fresh sign-in and saved-account 'Log into Muse' screens."""
+    text = str(body_text or "").lower()
+    if any(
+        marker in text
+        for marker in (
+            "log in or create an account",
+            "sign in to muse",
+            "continue with google",
+        )
+    ):
+        return True
+    return "log into muse" in text and "use another account" in text
+
+
 def _watch_muse_thread_url(page, task_id: str, on_conversation_url=None):
     """Persist concrete thread URLs immediately when Muse changes the page route."""
     if not on_conversation_url:
@@ -454,6 +488,17 @@ class MusePendingTaskLimitExceeded(RuntimeError):
     """The Gateway's Muse queue has no remaining capacity."""
 
 
+def _status_filter_clause(status: str | None) -> tuple[str | None, list[str]]:
+    norm = str(status or "").strip().lower()
+    if not norm or norm == "all":
+        return None, []
+    if norm in {"processing", "active"}:
+        return "status IN ('queued', 'submitting', 'processing', 'downloading')", []
+    if norm in {"completed", "failed", "cancelled", "queued", "submitting"}:
+        return "status=?", [norm]
+    return None, []
+
+
 class MuseBatchStore:
     """Keep Muse tasks separate from Seedance tasks in the shared SQLite DB."""
 
@@ -465,6 +510,9 @@ class MuseBatchStore:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA busy_timeout=30000")
         self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA temp_store=MEMORY")
+        self._conn.execute("PRAGMA cache_size=-32000")
         self._conn.execute(
             "CREATE TABLE IF NOT EXISTS muse_batch_tasks ("
             "id TEXT PRIMARY KEY, batch_id TEXT NOT NULL, account TEXT NOT NULL, "
@@ -492,7 +540,7 @@ class MuseBatchStore:
             "billing_quantity INTEGER NOT NULL DEFAULT 0, "
             "billing_chargeable INTEGER NOT NULL DEFAULT 1, "
             "billing_status TEXT NOT NULL DEFAULT '', "
-            "failure_code TEXT)"
+            "reused_from_task_id TEXT, failure_code TEXT)"
         )
         columns = {
             row[1] for row in self._conn.execute("PRAGMA table_info(muse_batch_tasks)").fetchall()
@@ -526,6 +574,7 @@ class MuseBatchStore:
             ("billing_chargeable", "INTEGER NOT NULL DEFAULT 1"),
             ("billing_status", "TEXT NOT NULL DEFAULT ''"),
             ("failure_code", "TEXT"),
+            ("reused_from_task_id", "TEXT"),
         ):
             if column not in columns:
                 self._conn.execute(f"ALTER TABLE muse_batch_tasks ADD COLUMN {column} {definition}")
@@ -725,7 +774,7 @@ class MuseBatchStore:
 
     def update(self, task_id: str, **values):
         allowed = {
-            "status", "result_url", "error", "started_at", "finished_at",
+            "prompt", "status", "result_url", "error", "started_at", "finished_at",
             "account", "account_email", "submission_state", "submitted_prompt",
             "conversation_url", "prompt_refusal_retry_count",
             "prompt_refusal_tried_accounts", "automatic_profile_retry_count",
@@ -816,7 +865,7 @@ class MuseBatchStore:
         The counter and tried-profile list live with the task so a Gateway
         restart cannot grant the task another automatic retry.
         """
-        if reason != "prompt_refusal":
+        if reason not in {"prompt_refusal", "stalled_artifact"}:
             return False
         expected_account = str(expected_account or "").strip()
         next_account = str(next_account or "").strip()
@@ -889,7 +938,9 @@ class MuseBatchStore:
                 (
                     next_account,
                     next_email,
-                    "Muse từ chối prompt ở profile trước; đang thử một lần trên profile Muse khác.",
+                    "Muse hiển thị thẻ video nhưng tệp MP4 không sẵn sàng tải về; đang tự động thử lại 1 lần trên profile Muse khác."
+                    if reason == "stalled_artifact"
+                    else "Muse từ chối prompt ở profile trước; đang thử một lần trên profile Muse khác.",
                     json.dumps(tried_accounts, ensure_ascii=False),
                     1 if reason == "prompt_refusal" else refusal_retry_count,
                     json.dumps(tried_accounts, ensure_ascii=False),
@@ -1194,7 +1245,7 @@ class MuseBatchStore:
         *,
         max_retries: int = 1,
     ) -> bool:
-        """Retry once elsewhere after an explicit account-level Muse refusal."""
+        """Requeue an explicitly refused submission on an untried account."""
         expected_account = str(expected_account or "").strip()
         next_account = str(next_account or "").strip()
         next_email = str(next_email or "").strip()
@@ -1203,7 +1254,7 @@ class MuseBatchStore:
         with self._lock, self._conn:
             row = self._conn.execute(
                 "SELECT status, account, submission_state, submitted_prompt, conversation_url, "
-                "selected_artifact_label, automatic_profile_retry_count, prompt_refusal_retry_count, "
+                "selected_artifact_label, result_url, automatic_profile_retry_count, prompt_refusal_retry_count, "
                 "automatic_profile_tried_accounts, prompt_refusal_tried_accounts, "
                 "reference_image_tried_accounts "
                 "FROM muse_batch_tasks WHERE id=?",
@@ -1217,6 +1268,7 @@ class MuseBatchStore:
                 and row["submitted_prompt"]
                 and row["conversation_url"]
                 and not row["selected_artifact_label"]
+                and not row["result_url"]
             ):
                 return False
             automatic_count = max(0, int(row["automatic_profile_retry_count"] or 0))
@@ -1249,13 +1301,13 @@ class MuseBatchStore:
                 "account=?, account_email=?, submitted_prompt=NULL, conversation_url=NULL, "
                 "selected_artifact_label=NULL, result_url=NULL, "
                 "error=?, "
-                "failure_code=NULL, started_at=NULL, finished_at=NULL, "
+                "failure_code=NULL, started_at=NULL, finished_at=NULL, poll_recovery_count=0, "
                 "automatic_profile_retry_count=?, automatic_profile_tried_accounts=? "
                 "WHERE id=? AND account=? AND status='processing' "
                 "AND submission_state IN ('sent','polling') "
                 "AND automatic_profile_retry_count=? AND prompt_refusal_retry_count=? "
                 "AND submitted_prompt IS NOT NULL AND conversation_url IS NOT NULL "
-                "AND selected_artifact_label IS NULL",
+                "AND selected_artifact_label IS NULL AND COALESCE(result_url, '')=''",
                 (
                     next_account,
                     next_email,
@@ -1566,8 +1618,13 @@ class MuseBatchStore:
         limit: int = 100,
         owner_id: str | None = None,
         media_type: str | None = None,
+        offset: int = 0,
+        status: str | None = None,
+        created_after: float | None = None,
+        created_before: float | None = None,
     ):
         page_limit = max(1, min(500, int(limit)))
+        page_offset = max(0, int(offset or 0))
         conditions = []
         params = []
         if owner_id == "unassigned":
@@ -1578,15 +1635,73 @@ class MuseBatchStore:
         if media_type:
             conditions.append("media_type=?")
             params.append(media_type)
+        status_clause, status_params = _status_filter_clause(status)
+        if status_clause:
+            conditions.append(status_clause)
+            params.extend(status_params)
+        if created_after is not None:
+            conditions.append("created_at >= ?")
+            params.append(float(created_after))
+        if created_before is not None:
+            conditions.append("created_at < ?")
+            params.append(float(created_before))
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
-        params.append(page_limit)
+        params.extend([page_limit, page_offset])
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM muse_batch_tasks" + where +
-                " ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                " ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?",
                 params,
             ).fetchall()
         return [self._serialize(row) for row in rows]
+
+    def status_counts(
+        self,
+        owner_id: str | None = None,
+        media_type: str | None = None,
+        created_after: float | None = None,
+        created_before: float | None = None,
+    ) -> dict[str, int]:
+        conditions = []
+        params = []
+        if owner_id == "unassigned":
+            conditions.append("(owner_id IS NULL OR owner_id='')")
+        elif owner_id:
+            conditions.append("owner_id=?")
+            params.append(owner_id)
+        if media_type:
+            conditions.append("media_type=?")
+            params.append(media_type)
+        if created_after is not None:
+            conditions.append("created_at >= ?")
+            params.append(float(created_after))
+        if created_before is not None:
+            conditions.append("created_at < ?")
+            params.append(float(created_before))
+        where = " WHERE " + " AND ".join(conditions) if conditions else ""
+        counts = {
+            "total": 0,
+            "queued": 0,
+            "submitting": 0,
+            "processing": 0,
+            "completed": 0,
+            "failed": 0,
+            "cancelled": 0,
+            "active": 0,
+        }
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM muse_batch_tasks" + where + " GROUP BY status",
+                params,
+            ).fetchall()
+        for row in rows:
+            status = str(row["status"] or "").strip().lower()
+            cnt = int(row["cnt"] or 0)
+            counts["total"] += cnt
+            if status in counts:
+                counts[status] += cnt
+        counts["active"] = counts["queued"] + counts["submitting"] + counts["processing"]
+        return counts
 
     def pending_billing_groups(
         self, *, owner_id: str | None = None, media_type: str = "image", limit: int = 40
@@ -1649,7 +1764,14 @@ class MuseBatchStore:
                 rows.append(item)
         return [self._serialize(row) for row in sorted(rows, key=lambda row: (row["created_at"], row["id"]))]
 
-    def count(self, owner_id: str | None = None, media_type: str | None = None) -> int:
+    def count(
+        self,
+        owner_id: str | None = None,
+        media_type: str | None = None,
+        status: str | None = None,
+        created_after: float | None = None,
+        created_before: float | None = None,
+    ) -> int:
         conditions = []
         params = []
         if owner_id == "unassigned":
@@ -1660,6 +1782,16 @@ class MuseBatchStore:
         if media_type:
             conditions.append("media_type=?")
             params.append(media_type)
+        status_clause, status_params = _status_filter_clause(status)
+        if status_clause:
+            conditions.append(status_clause)
+            params.extend(status_params)
+        if created_after is not None:
+            conditions.append("created_at >= ?")
+            params.append(float(created_after))
+        if created_before is not None:
+            conditions.append("created_at < ?")
+            params.append(float(created_before))
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
         with self._lock:
             row = self._conn.execute(
@@ -1855,6 +1987,30 @@ class MuseBatchStore:
             ).fetchall()
         return [str(row[0]) for row in rows]
 
+    def resume_video_download(self, task_id: str) -> str | None:
+        """Claim only an already generated, named video on its original thread."""
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT * FROM muse_batch_tasks WHERE id=? AND media_type='video' "
+                "AND status='failed' AND failure_code IN ('MUSE_RENDER_WAIT_EXHAUSTED', "
+                "'MUSE_VIDEO_DOWNLOAD_FAILED') AND result_url IS NULL AND submitted_prompt!=''",
+                (task_id,),
+            ).fetchone()
+            if not row or not _is_muse_specific_thread_url(row["conversation_url"]):
+                return None
+            label = str(row["selected_artifact_label"] or "")
+            if not _is_artifact_label(label, "video") or not _artifact_filename(label).lower().endswith(".mp4"):
+                return None
+            cursor = self._conn.execute(
+                "UPDATE muse_batch_tasks SET status='processing', submission_state='polling', "
+                "error='', failure_code=NULL, poll_recovery_count=0, started_at=?, finished_at=NULL "
+                "WHERE id=? AND status='failed' AND result_url IS NULL AND conversation_url=? "
+                "AND selected_artifact_label=? AND NOT EXISTS (SELECT 1 FROM muse_batch_tasks "
+                "WHERE account=? AND status IN ('submitting','processing'))",
+                (time.time(), task_id, row["conversation_url"], label, row["account"]),
+            )
+            return row["batch_id"] if cursor.rowcount == 1 else None
+
     def repoll_failed_image_downloads(self) -> list[dict]:
         """Resume only image downloads rejected because a title had no filename.
 
@@ -1909,7 +2065,8 @@ class MuseBatchStore:
                 f"(status='failed' AND (error IN ({placeholders}) OR "
                 "(error LIKE 'Page.goto: Timeout%' AND submitted_prompt IS NOT NULL "
                 "AND created_at>=?) OR "
-                "(media_type='video' AND (error LIKE 'Muse chưa trả video sau 300 giây%' "
+                "(media_type='video' AND COALESCE(failure_code, '')='' "
+                "AND (error LIKE 'Muse chưa trả video sau 300 giây%' "
                 "OR error LIKE 'Muse chưa trả video sau 600 giây%' "
                 "OR error LIKE 'Muse chưa trả video sau 900 giây%' "
                 "OR error LIKE 'Muse chưa trả video sau 1800 giây%') "
@@ -1968,6 +2125,159 @@ class MuseThreadUrlUnavailableError(MuseGenerationError):
         )
 
 
+class MuseVideoUnavailableError(MuseGenerationError):
+    failure_code = "MUSE_VIDEO_UNAVAILABLE"
+
+    def __init__(self):
+        super().__init__("Muse báo dịch vụ tạo video không khả dụng cho tài khoản này. Không có MP4 được tạo.")
+
+
+_VIDEO_WAIT_UNIT = re.compile(
+    r"(\d{1,4}(?:[.,]\d+)?)\s*(weeks?|tuần|days?|ngày|d|hours?|hrs?|giờ|h|minutes?|mins?|phút|m|seconds?|secs?|giây|s)(?![^\W\d_])"
+)
+
+
+def _muse_video_reset_at(response: str, now: float) -> float | None:
+    """Read an explicit retry time, never a retrospective 'last 24 hours'."""
+    text = _normalize_muse_text(response)
+    for marker in re.finditer(
+        r"\b(?:try again|retry|wait|resets?|refreshes?|renews?|available again|"
+        r"(?:generate|create|make) (?:more |another )?videos?(?: again)?|"
+        r"thử lại|chờ|đợi|đặt lại|làm mới|cấp lại|khôi phục|tạo (?:lại |thêm )?video(?: lại)?(?=\s+(?:sau|vào|lúc))|"
+        r"còn lại|mở lại|quay lại|come back)\b", text,
+    ):
+        tail = text[marker.end():].lstrip(" :–-")[:120]
+        countdown = re.match(r"(?:in|after|sau)\s+(\d{1,3}):([0-5]\d):([0-5]\d)\b", tail)
+        if countdown:
+            hours, minutes, seconds = map(int, countdown.groups())
+            delay = hours * 3600 + minutes * 60 + seconds
+            if delay:
+                return now + delay
+        tail = re.sub(r"^(?:(?:in|after|for|about|approximately|sau|khoảng|nữa|vào|lúc|at|on|trong|còn)\s+)+", "", tail)
+        seconds = 0
+        while part := _VIDEO_WAIT_UNIT.match(tail):
+            amount, unit = part.groups()
+            factor = (604800 if unit.startswith(("w", "tuần")) else
+                      86400 if unit.startswith(("d", "ngày")) else
+                      3600 if unit.startswith(("h", "giờ")) else
+                      60 if unit.startswith(("m", "phút")) else 1)
+            seconds += float(amount.replace(",", ".")) * factor
+            tail = re.sub(r"^[,\s]*(?:(?:and|và)\s+)?", "", tail[part.end():])
+        if 0 < seconds <= 366 * 86400 and not tail.startswith(("qua", "ago")):
+            return now + seconds
+        # Accept a clock, optionally with a date, timezone or tomorrow.
+        tail = re.sub(r"\b(\d{1,2})\s*(am|pm)\b", r"\1:00 \2", tail) if ":" not in tail else tail
+        clock = re.search(r"\b(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?\b", tail)
+        if not clock:
+            continue
+        try:
+            zone = ZoneInfo(os.getenv("DOLA_LIMIT_RESET_TZ") or "Asia/Ho_Chi_Minh")
+        except (ValueError, KeyError):
+            zone = timezone(timedelta(hours=7))
+        try:
+            offset = re.search(r"(?:gmt|utc)(?:\s*([+-])(\d{1,2})(?::?(\d{2}))?)?", tail)
+            if offset:
+                zone = timezone(timedelta(hours=int(offset[2] or 0), minutes=int(offset[3] or 0))
+                                * (-1 if offset[1] == "-" else 1))
+            local = datetime.fromtimestamp(now, zone)
+            hour = int(clock[1])
+            if clock[4]:
+                hour = hour % 12 + (12 if clock[4] == "pm" else 0)
+            target = local.replace(hour=hour, minute=int(clock[2]), second=int(clock[3] or 0), microsecond=0)
+            date = re.search(r"\b(\d{1,4})[/.-](\d{1,2})(?:[/.-](\d{2,4}))?\b", tail)
+            if date:
+                day, month, year = int(date[1]), int(date[2]), int(date[3] or local.year)
+                if len(date[1]) == 4:
+                    year, day = day, year
+                target = target.replace(year=year if year >= 100 else 2000 + year, month=month, day=day)
+                if not date[3] and target <= local:
+                    target = target.replace(year=local.year + 1)
+            elif "tomorrow" in tail or "ngày mai" in tail or target <= local:
+                target += timedelta(days=1)
+            if target > local:
+                return target.timestamp()
+        except (ValueError, OverflowError):
+            continue
+    return None
+
+
+class MuseVideoLimitError(MuseGenerationError):
+    failure_code = "MUSE_VIDEO_LIMIT"
+    fallback_days = 1
+
+    def __init__(self, response_excerpt: str = ""):
+        self.response_excerpt = _normalize_muse_text(response_excerpt)[:300]
+        now = time.time()
+        deadline = _muse_video_reset_at(response_excerpt, now)
+        self.reset_at = deadline or now + self.fallback_days * 86400
+        self.estimated = deadline is None
+        super().__init__("Muse báo đã hết lượt tạo video.")
+
+
+class MuseVideoWeeklyLimitError(MuseVideoLimitError):
+    failure_code = "MUSE_VIDEO_WEEKLY_LIMIT"
+    fallback_days = 7
+
+
+class MuseVideoDailyLimitError(MuseVideoLimitError):
+    failure_code = "MUSE_VIDEO_DAILY_LIMIT"
+
+
+class MuseVideoRefusedError(MuseGenerationError):
+    failure_code = "MUSE_VIDEO_REFUSED"
+
+    def __init__(self, response_excerpt: str = ""):
+        self.response_excerpt = re.sub(r"\s+", " ", str(response_excerpt or "")).strip()[:300]
+        message = "Muse từ chối tạo video này. Hãy xem phản hồi trong hội thoại và điều chỉnh nội dung."
+        if self.response_excerpt:
+            message += f" Phản hồi Muse: {self.response_excerpt}"
+        super().__init__(message)
+
+
+class MuseVideoSafetyBlockError(MuseGenerationError):
+    """A safety denial triggers one bounded rewrite/profile retry before failing."""
+
+    failure_code = "MUSE_VIDEO_SAFETY_BLOCKED"
+
+    def __init__(self, response_excerpt: str = ""):
+        self.response_excerpt = re.sub(r"\s+", " ", str(response_excerpt or "")).strip()[:300]
+        message = (
+            "Muse đã chặn video ở bước kiểm tra an toàn và không tạo tệp MP4. "
+            "Hãy xem phản hồi trong hội thoại Muse và chỉnh lại nội dung trước khi tạo lại."
+        )
+        if self.response_excerpt:
+            message += f" Phản hồi Muse: {self.response_excerpt}"
+        super().__init__(message)
+
+
+class MuseImageSafetyBlockError(MuseGenerationError):
+    """Muse blocked image generation at safety/policy check without returning an image."""
+
+    failure_code = "MUSE_IMAGE_SAFETY_BLOCKED"
+
+    def __init__(self, response_excerpt: str = ""):
+        self.response_excerpt = re.sub(r"\s+", " ", str(response_excerpt or "")).strip()[:300]
+        message = (
+            "Muse đã chặn ảnh ở bước kiểm tra an toàn và không tạo ảnh đầu ra. "
+            "Hãy xem phản hồi trong hội thoại Muse và chỉnh lại prompt hoặc ảnh tham chiếu trước khi tạo lại."
+        )
+        if self.response_excerpt:
+            message += f" Phản hồi Muse: {self.response_excerpt}"
+        super().__init__(message)
+
+
+class MuseVideoArtifactStalledError(MuseGenerationError):
+    """Muse displayed a video card whose MP4 never became ready even after reload."""
+
+    failure_code = "MUSE_VIDEO_DOWNLOAD_FAILED"
+
+    def __init__(self, message: str = ""):
+        super().__init__(
+            message
+            or "Muse đã hiển thị thẻ video nhưng tệp MP4 không sẵn sàng tải về sau khi tải lại hội thoại."
+        )
+
+
 class MusePromptRefusalError(MuseGenerationError):
     """Muse explicitly refused the submitted prompt, rather than failing transport."""
 
@@ -2012,20 +2322,6 @@ class MuseCreditExhaustedError(MuseGenerationError):
         self.response_excerpt = re.sub(r"\s+", " ", str(response_excerpt or "")).strip()[:300]
         super().__init__(
             "Muse báo profile đã hết credit; Gateway sẽ tắt điều phối Muse cho profile này."
-            + (f" Phản hồi: {self.response_excerpt}" if self.response_excerpt else "")
-        )
-
-
-class MuseVideoDailyLimitError(MuseGenerationError):
-    """Muse explicitly refused video generation because the profile hit its daily/24h video limit."""
-
-    failure_code = "MUSE_VIDEO_DAILY_LIMIT"
-
-    def __init__(self, response_excerpt: str):
-        self.response_excerpt = re.sub(r"\s+", " ", str(response_excerpt or "")).strip()[:300]
-        super().__init__(
-            "Muse báo profile đã hết lượt tạo video trong 24 giờ qua; "
-            "Gateway sẽ tắt điều phối Muse cho profile này."
             + (f" Phản hồi: {self.response_excerpt}" if self.response_excerpt else "")
         )
 
@@ -2236,6 +2532,13 @@ def _muse_prompt_clarification_visible(body_text: str, *prompt_candidates: str) 
         "looks cut off",
         "looks truncated",
         "resend the full",
+        "please re-upload the reference",
+        "please upload the reference image",
+        "gửi lại image1",
+        "gửi lại ảnh tham chiếu",
+        "tải lại ảnh tham chiếu",
+        "chưa nhận được ảnh đính kèm",
+        "không thấy ảnh đính kèm",
         "send the full brief",
         "no reference images attached",
         "there are no reference images",
@@ -2344,6 +2647,149 @@ def _muse_reference_image_refusal(response_text: str) -> bool:
         "did not create a video",
     ))
     return reference_failure and no_video_created
+
+
+def _check_muse_video_limit(response: str, instruction: str = "") -> None:
+    response = _normalize_muse_text(response)
+    if not response or response in instruction:
+        return
+    limit = re.search(
+        r"(?:reached|hit|exceeded|used up) (?:your |the )?(?:weekly|7[- ]day) video (?:generation |creation )?(?:limit|quota)|"
+        r"(?:reached|hit|exceeded) (?:your |the )?weekly (?:limit|quota) (?:for|on) video|"
+        r"weekly video (?:generation |creation )?(?:limit|quota) (?:has been |is )?(?:reached|exceeded|exhausted)|"
+        r"(?:giới hạn|hạn mức|lượt|ngân sách) tạo video (?:trong 7 ngày|hàng tuần|tuần này) (?:đã )?(?:hết|cạn)|"
+        r"(?:hết|chạm|đạt) (?:giới hạn|hạn mức|lượt|ngân sách) tạo video (?:trong 7 ngày|hàng tuần|tuần này)",
+        response,
+    )
+    if limit and limit.group() not in instruction:
+        raise MuseVideoWeeklyLimitError(response)
+    if _muse_video_daily_limit_reached(response) and not _muse_video_daily_limit_reached(instruction):
+        raise MuseVideoDailyLimitError(response)
+    if re.search(
+        r"(?:reached|hit|exceeded|used up) (?:your |the )?video (?:generation |creation )?(?:limit|quota)|"
+        r"(?:weekly )?video (?:generation |creation )?(?:limit|quota) (?:reached|exceeded|(?:will )?resets?)|"
+        r"(?:you can|you’ll be able to) (?:generate|create|make) (?:more |another )?videos? (?:again |in |after )|"
+        r"(?:giới hạn|hạn mức|lượt|ngân sách) (?:tạo )?video.{0,40}(?:hết|đặt lại|làm mới)|"
+        r"(?:có thể|được) tạo (?:lại |thêm )?video (?:lại )?(?:sau|vào|lúc)",
+        response,
+    ) and _muse_video_reset_at(response, time.time()):
+        raise MuseVideoLimitError(response)
+
+
+async def _check_video_refusal(page, submitted_text: str, prompt: str) -> None:
+    """Ignore prior turns and the Activity panel, which also lists older failures."""
+    try:
+        chat = await page.evaluate("""() => (
+            document.querySelector('[aria-label="Chat messages"]') ||
+            document.querySelector('[aria-label="Chat thread"]')
+        )?.innerText""")
+    except Exception:
+        return
+    response = _latest_turn_response(chat, submitted_text, fallback_prompt=prompt)
+    # Muse may collapse long user messages. Never interpret quoted instructions
+    # inside the prompt itself as the provider's decision.
+    if not response:
+        return
+    instruction = _normalize_muse_text(submitted_text)
+    _check_muse_video_limit(response, instruction)
+    if _video_retry_in_progress(response):
+        return
+    unavailable = "dịch vụ tạo video tạm không khả dụng cho tài khoản"
+    if unavailable in response and unavailable not in instruction and "không có mp4" in response:
+        raise MuseVideoUnavailableError()
+    if _video_blocked_without_output(response, submitted_text):
+        raise MuseVideoSafetyBlockError(response_excerpt=response)
+    # Keep transport, account and reference errors on their dedicated paths.
+    if any(check(response) for check in (
+        _muse_video_daily_limit_reached, _muse_credit_exhausted, _muse_profile_region_restricted,
+        _muse_reference_image_refusal, _muse_upstream_video_failure,
+    )):
+        return
+    refusal = re.search(
+        r"(?:không thể|từ chối) (?:tạo|dựng|làm|xuất) (?:được )?(?:video|clip|cảnh) này|"
+        r"(?:i |we )(?:can['’]t|cannot|won['’]t) (?:create|generate|make) (?:this|that|the requested) video|"
+        r"(?:video|cảnh|yêu cầu)(?: này)? (?:đã )?bị (?:từ chối|chặn)|"
+        r"(?:video generation|this request|the request) (?:was|has been) (?:blocked|refused|rejected)|"
+        r"bạn duyệt bản này thì (?:tôi|mình) tạo lại ngay|"
+        r"tạo lại theo bản đã chỉnh này",
+        response,
+    )
+    if (refusal and refusal.group() not in instruction) or (
+        _muse_video_refusal_kind(response) == "request_refused"
+        and _muse_video_refusal_kind(instruction) != "request_refused"
+    ):
+        raise MuseVideoRefusedError(response_excerpt=response)
+
+
+def _video_retry_in_progress(response: str) -> bool:
+    return bool(re.search(
+        r"đang (?:thử|tạo|dựng|render) lại|đang tiếp tục (?:tạo|dựng|render)|"
+        r"\b(?:retrying|trying again|still rendering|still generating)\b",
+        response[-250:],
+    ))
+
+
+def _video_blocked_without_output(response: str, submitted_text: str) -> bool:
+    """Require a provider block and a nearby explicit failure to produce a video."""
+    text = _normalize_muse_text(response)
+    instruction = _normalize_muse_text(submitted_text)
+    blocked = (
+        r"chặn (?:ở|trong) bước kiểm tra(?: an toàn)?|bị chặn vì lý do an toàn|"
+        r"bị chặn bởi bộ lọc an toàn|hệ thống chặn[^.!?]{0,100}ở bước kiểm tra(?: an toàn)?|"
+        r"(?:hệ thống|công cụ|bộ lọc)(?: tạo video| dựng video| video| an toàn)? (?:đã )?chặn (?:yêu cầu|video|cảnh|lần tạo)\b|"
+        r"(?:yêu cầu|video|cảnh)(?: này)? (?:đã )?bị chặn\b|"
+        r"blocked (?:by|at) (?:the )?safety (?:filters?|checks?)\b"
+    )
+    no_output = (
+        r"(?:chưa|không) có (?:file |tệp |video )?mp4\b|"
+        r"(?:chưa|không) tạo được(?: video)?[.!?]|(?:chưa|không) có video để gửi|(?:chưa|không) tạo được (?:file mp4|video)\b|"
+        r"(?:không|chưa) xuất (?:ra )?(?:file |tệp )?mp4|(?:không|chưa) dựng được video|"
+        r"video (?:chưa|không) tạo được|no (?:mp4|video) was (?:generated|created)|no mp4 file|"
+        r"vẫn còn thiếu"
+    )
+    for match in re.finditer(blocked, text):
+        if match.group() in instruction:
+            continue
+        nearby = text[max(0, match.start() - 220):match.end() + 220]
+        if any(m.group() not in instruction for m in re.finditer(no_output, nearby)):
+            return True
+    return False
+
+
+def _image_blocked_without_output(response: str, submitted_text: str) -> bool:
+    """Detect explicit safety/policy blocks for image generation with no output image."""
+    text = _normalize_muse_text(response)
+    instruction = _normalize_muse_text(submitted_text)
+    if not text:
+        return False
+    blocked = (
+        r"chặn (?:ở|trong) bước kiểm tra an toàn|bị chặn vì lý do an toàn|"
+        r"bị chặn bởi bộ lọc an toàn|hệ thống chặn[^.!?]{0,100}ở bước kiểm tra an toàn|"
+        r"(?:hệ thống|công cụ|bộ lọc)(?: tạo ảnh| ảnh| an toàn)? (?:đã )?chặn (?:yêu cầu|ảnh|hình ảnh|lần tạo)\b|"
+        r"(?:yêu cầu|ảnh|hình ảnh)(?: này)? (?:đã )?bị chặn\b|"
+        r"blocked (?:by|at) (?:the )?(?:safety|content|policy) (?:filters?|checks?|guidelines?)\b|"
+        r"violat(?:es?|ed) (?:our )?(?:content|safety|community|usage) (?:polic(?:y|ies)|guidelines?|standards?)\b|"
+        r"vi phạm (?:chính sách|tiêu chuẩn|quy tắc) (?:an toàn|nội dung|cộng đồng)"
+    )
+    no_output = (
+        r"(?:chưa|không) (?:tạo|xuất) được(?: ảnh| hình ảnh)?|"
+        r"(?:chưa|không) có (?:ảnh|hình ảnh|file|tệp)|"
+        r"no image was (?:generated|created)|"
+        r"(?:unable|can['’]t|cannot|could(?:n['’]t| not)) (?:to )?(?:generate|create) (?:this|the|an?)? ?image"
+    )
+    for match in re.finditer(blocked, text):
+        if match.group() in instruction:
+            continue
+        nearby = text[max(0, match.start() - 220):match.end() + 220]
+        if (
+            any(m.group() not in instruction for m in re.finditer(no_output, nearby))
+            or "policy" in match.group()
+            or "vi phạm" in match.group()
+            or "safety" in match.group()
+            or "bộ lọc an toàn" in match.group()
+        ):
+            return True
+    return False
 
 
 def _muse_video_refusal_kind(response_text: str) -> str | None:
@@ -3002,6 +3448,16 @@ def _safe_extension(content_type: str, media_type: str) -> str:
     return ".mp4" if media_type == "video" else ".png"
 
 
+def _should_refresh_empty_thread(media_type, reads, elapsed, remaining, current_url, saved_url, stop):
+    # Re-read only the confirmed thread. Never resubmit or extend the deadline.
+    times = (90, 210) if media_type == "image" else (210, 450)
+    return (
+        stop is False and remaining > 30 and reads < len(times) and elapsed >= times[reads]
+        and _is_muse_specific_thread_url(current_url) and _is_muse_specific_thread_url(saved_url)
+        and _muse_page_route(current_url) == _muse_page_route(saved_url)
+    )
+
+
 async def _media_snapshot(page, prompt: str) -> dict:
     try:
         return await page.evaluate(
@@ -3050,21 +3506,44 @@ async def _media_snapshot(page, prompt: str) -> dict:
                 ))
                 .sort((a, b) => a.area - b.area);
               const activeViewer = viewerOverlays.at(-1)?.element || null;
+              const describeMedia = (item) => {
+                  const nw = item.naturalWidth || 0;
+                  const nh = item.naturalHeight || 0;
+                  return {
+                    src: item.currentSrc || item.src || item.querySelector('source')?.src || '',
+                    kind: (item.tagName || '').toLowerCase(),
+                    is_avatar: Boolean(item.closest('[aria-label="Muse avatar"], [class*="status-avatar"]')),
+                    in_video_player: Boolean(item.closest('[aria-label="Video player"], [aria-label="Trình phát video"]')),
+                    video_ready: Boolean(item.videoWidth && item.videoHeight && item.readyState >= 1),
+                    width: nw,
+                    height: nh,
+                    natural_area: nw * nh,
+                    in_image_preview: Boolean(item.closest('[role="group"][aria-label="Image preview"], [aria-label="Image preview"]')),
+                    ...visibility(item),
+                    ...withContext(item)
+                  };
+                };
               const viewerMedia = activeViewer ? Array.from(activeViewer.querySelectorAll('video, img'))
-                .map((item) => ({
-                  src: item.currentSrc || item.src || item.querySelector('source')?.src || '',
-                  kind: (item.tagName || '').toLowerCase(),
-                  width: item.naturalWidth || 0,
-                  ...visibility(item),
-                  ...withContext(item)
-                }))
-                .filter((item) => item.src) : [];
+                .map(describeMedia).filter((item) => item.src) : [];
               return {
               images: Array.from(document.querySelectorAll('img'))
-                .map((item) => ({src: item.currentSrc || item.src || '', alt: item.alt || '', width: item.naturalWidth || 0, ...visibility(item), ...withContext(item)}))
+                .map((item) => {
+                  const nw = item.naturalWidth || 0;
+                  const nh = item.naturalHeight || 0;
+                  return {
+                    src: item.currentSrc || item.src || '',
+                    alt: item.alt || '',
+                    width: nw,
+                    height: nh,
+                    natural_area: nw * nh,
+                    in_image_preview: Boolean(item.closest('[role="group"][aria-label="Image preview"], [aria-label="Image preview"]')),
+                    ...visibility(item),
+                    ...withContext(item)
+                  };
+                })
                 .filter((item) => item.src),
               videos: Array.from(document.querySelectorAll('video'))
-                .map((item) => ({src: item.currentSrc || item.src || item.querySelector('source')?.src || '', ...visibility(item), ...withContext(item)}))
+                .map(describeMedia)
                 .filter((item) => item.src),
               links: Array.from(document.querySelectorAll('a[href]'))
                 .map((item) => ({src: item.href || '', text: (item.innerText || item.getAttribute('aria-label') || '').trim(), ...withContext(item)}))
@@ -3151,6 +3630,20 @@ def _visible_viewer_sources(
         ]
     else:
         media_items = snapshot.get(group, [])
+    if media_type == "video" and selected_artifact_label:
+        media_items = [item for item in media_items if not item.get("is_avatar")]
+        # A viewer can contain other videos (avatar or gallery). Only the
+        # active player of the opened card owns its otherwise anonymous blob.
+        # Wide layouts may place that player in a side panel without a dialog.
+        players = [item for item in media_items if item.get("in_video_player") and item.get("visible")]
+        if players:
+            if len(players) != 1 or not players[0].get("video_ready"):
+                return []
+            media_items = players
+            source = str(players[0].get("src") or "")
+            if source.startswith("blob:https://muse.ai/") and source not in previous:
+                return [{"src": source, "kind": "video", "content_type": "video/mp4",
+                         "area": int(players[0].get("area") or 0), "viewer_scoped": True}]
     for item in media_items:
         source = str(item.get("src") or "")
         if selected_artifact_label:
@@ -3172,13 +3665,43 @@ def _visible_viewer_sources(
             and item.get("visible") is True
             and int(item.get("area") or 0) >= minimum_area
         ):
+            width = int(item.get("width") or 0)
+            height = int(item.get("height") or 0)
+            natural_area = int(item.get("natural_area") or (width * height))
             candidates.append({
                 "src": source,
                 "kind": media_type,
                 "content_type": content_type,
                 "area": int(item.get("area") or 0),
+                "width": width,
+                "height": height,
+                "natural_area": natural_area,
+                "in_image_preview": bool(item.get("in_image_preview")),
                 "viewer_scoped": snapshot.get("viewer_scoped") is True,
             })
+    if candidates:
+        deduped_by_src: dict[str, dict] = {}
+        for item in candidates:
+            key = item["src"]
+            existing = deduped_by_src.get(key)
+            item_rank = (
+                bool(item.get("in_image_preview")),
+                int(item.get("natural_area") or 0),
+                int(item.get("width") or 0),
+                int(item.get("area") or 0),
+            )
+            if existing is None:
+                deduped_by_src[key] = item
+            else:
+                existing_rank = (
+                    bool(existing.get("in_image_preview")),
+                    int(existing.get("natural_area") or 0),
+                    int(existing.get("width") or 0),
+                    int(existing.get("area") or 0),
+                )
+                if item_rank > existing_rank:
+                    deduped_by_src[key] = item
+        candidates = list(deduped_by_src.values())
     if (
         not candidates
         and media_type == "video"
@@ -3203,12 +3726,41 @@ def _visible_viewer_sources(
         ]
         if len(scoped_video_candidates) == 1:
             return scoped_video_candidates
-    candidates = sorted(candidates, key=lambda item: item["area"], reverse=True)
+    if media_type == "image" and snapshot.get("viewer_scoped") is True:
+        if any(item.get("in_image_preview") for item in candidates):
+            candidates = [item for item in candidates if item.get("in_image_preview")]
+        candidates = sorted(
+            candidates,
+            key=lambda item: (
+                bool(item.get("in_image_preview")),
+                int(item.get("natural_area") or 0),
+                int(item.get("width") or 0),
+                int(item.get("area") or 0),
+            ),
+            reverse=True,
+        )
+    else:
+        candidates = sorted(candidates, key=lambda item: item["area"], reverse=True)
     if (
         selected_artifact_label
         and not _artifact_filename(selected_artifact_label)
         and len(candidates) != 1
     ):
+        if media_type == "image" and snapshot.get("viewer_scoped") is True and len(candidates) > 1:
+            top, runner_up = candidates[0], candidates[1]
+            top_has_preview_advantage = (
+                bool(top.get("in_image_preview"))
+                and (
+                    int(top.get("natural_area") or 0) > int(runner_up.get("natural_area") or 0)
+                    or int(top.get("width") or 0) > int(runner_up.get("width") or 0)
+                )
+            )
+            all_blob_with_strict_area_winner = (
+                all(str(c.get("src") or "").startswith("blob:") for c in candidates)
+                and int(top.get("natural_area") or 0) > int(runner_up.get("natural_area") or 0) > 0
+            )
+            if top_has_preview_advantage or all_blob_with_strict_area_winner:
+                return [top]
         # A title-only card cannot disambiguate multiple images in one viewer.
         return []
     return candidates
@@ -3290,19 +3842,6 @@ def _muse_complete_prompt_visible(
         return True
     fragments = _prompt_fragments(content_prompt)
     return len(fragments) >= 2 and sum(fragment in visible for fragment in fragments) >= 2
-
-
-async def _stable_element(item):
-    """Resolve a locator to a fixed DOM element before the page can re-order it."""
-    element_handle = getattr(item, "element_handle", None)
-    if callable(element_handle):
-        try:
-            handle = await element_handle()
-            if handle is not None:
-                return handle
-        except Exception:
-            pass
-    return item
 
 
 async def _artifact_button_label(item) -> str:
@@ -3475,13 +4014,19 @@ async def _artifact_buttons(page, media_type: str) -> list:
     """Find all generated artifact controls of the requested media kind."""
     expected = "video" if media_type == "video" else "image"
     buttons = page.locator("button, [role='button']")
+    # A closing menu can remove several buttons between count() and nth().
+    # Read all labels in one pass and only resolve matching controls. Recheck
+    # the label on the pinned node so a reordered list cannot select a new job.
+    labels = await buttons.evaluate_all("""nodes => nodes.map(node => [
+        node.getAttribute('aria-label'), node.getAttribute('title'), node.innerText
+    ].join(' ').trim())""")
     matches = []
-    for index in range(await buttons.count()):
-        item = await _stable_element(buttons.nth(index))
+    for index, label in enumerate(labels):
+        if not _is_artifact_label(label, expected):
+            continue
         try:
-            label = await _artifact_button_label(item)
-            normalized = re.sub(r"\s+", " ", label).strip().casefold()
-            if _is_artifact_label(normalized, expected):
+            item = await buttons.nth(index).element_handle(timeout=500)
+            if item and _normalize_muse_text(await _artifact_button_label(item)) == _normalize_muse_text(label):
                 matches.append(item)
         except Exception:
             continue
@@ -3511,6 +4056,14 @@ async def _artifact_signatures(page, media_type: str) -> set[str]:
     return signatures
 
 
+def _partial_video_card(label: str, requested_duration: int | None) -> bool:
+    """Ignore explicitly numbered drafts shorter than the requested final cut."""
+    if not requested_duration or not re.search(r"(?<![a-z0-9])(?:part|draft|segment)[-_ ]*\d+", label, re.I):
+        return False
+    match = re.search(r"video duration:\s*(\d+):(\d\d)\b", label, re.I)
+    return bool(match and int(match[1]) * 60 + int(match[2]) < requested_duration)
+
+
 async def _open_new_artifact(
     page,
     prompt: str,
@@ -3523,15 +4076,24 @@ async def _open_new_artifact(
     selected_artifact_label: str | None = None,
     allow_unique_unmatched_new_artifact: bool = False,
     conversation_scoped: bool = False,
+    available_buttons: list | None = None,
 ) -> str | None:
     """Open the task artifact, using a specific thread URL as the primary scope."""
-    all_buttons = await _artifact_buttons(page, media_type)
+    all_buttons = available_buttons if available_buttons is not None else await _artifact_buttons(page, media_type)
     if conversation_scoped and selected_artifact_label:
         expected = _normalize_muse_text(selected_artifact_label)
         matching_labels = [
             item for item in all_buttons
             if _normalize_muse_text(await _artifact_button_label(item)) == expected
         ]
+        # Muse may change the accessible prefix or append a badge after a
+        # reload. Only accept an exact, unique filename in the saved thread.
+        filename = _artifact_filename(selected_artifact_label).casefold()
+        if not matching_labels and filename:
+            matching_labels = [
+                item for item in all_buttons
+                if _artifact_filename(await _artifact_button_label(item)).casefold() == filename
+            ]
         if len(matching_labels) > 1:
             raise MuseAmbiguousArtifactError(
                 media_type, len(matching_labels), [selected_artifact_label] * len(matching_labels)
@@ -3545,7 +4107,7 @@ async def _open_new_artifact(
             return None
         target = matching_labels[0]
         label = await _artifact_button_label(target)
-        await target.click(timeout=5000)
+        await _click_muse_control(target, timeout_ms=5000)
         return label
 
     if conversation_scoped and previous_signatures is not None:
@@ -3566,7 +4128,7 @@ async def _open_new_artifact(
                 f"label={label[:140]!r}",
                 flush=True,
             )
-            await target.click(timeout=5000)
+            await _click_muse_control(target, timeout_ms=5000)
             return label
 
     needle = re.sub(r"\s+", " ", str(prompt or "")).strip().casefold()
@@ -3589,7 +4151,7 @@ async def _open_new_artifact(
             )
             return None
         label = await _artifact_button_label(target)
-        await target.click(timeout=5000)
+        await _click_muse_control(target, timeout_ms=5000)
         return label
     if previous_signatures is not None:
         new_matching_buttons = []
@@ -3630,7 +4192,7 @@ async def _open_new_artifact(
                     f"candidates={len(new_matching_buttons)}",
                     flush=True,
                 )
-                await target.click(timeout=5000)
+                await _click_muse_control(target, timeout_ms=5000)
                 return label
             raise MuseAmbiguousArtifactError(media_type, len(new_matching_buttons), labels)
         target = new_matching_buttons[0] if new_matching_buttons else None
@@ -3657,7 +4219,7 @@ async def _open_new_artifact(
                 f"[muse-batch] opening artifact via={selection_reason} label={label[:140]!r}",
                 flush=True,
             )
-            await target.click(timeout=5000)
+            await _click_muse_control(target, timeout_ms=5000)
             return label
     # A repeated prompt can produce an identical button signature. Accept the
     # latest match only when its count grew; ignore overall feed growth because
@@ -3683,7 +4245,7 @@ async def _open_new_artifact(
         f"[muse-batch] opening artifact via=prompt_or_count label={label[:140]!r}",
         flush=True,
     )
-    await target.click(timeout=5000)
+    await _click_muse_control(target, timeout_ms=5000)
     return label
 
 
@@ -5072,20 +5634,26 @@ async def _submit_prompt(
         return len(fragments) >= 2 and newly_visible_fragments >= 2
 
     send_attempted = False
-    try:
-        send_buttons = page.locator('//button[@aria-label="Send"]')
-        send_button_count = await send_buttons.count()
-    except Exception:
-        send_buttons = None
-        send_button_count = 0
     send_button = None
-    for index in range(send_button_count):
-        item = send_buttons.nth(index)
+    # The editor mounts before Muse finishes connecting. Sending Enter while
+    # the button is still disabled can just add a newline to the draft.
+    for attempt in range(21):
         try:
-            if await item.is_visible() and await item.is_enabled():
-                send_button = item
+            buttons = page.locator('//button[@aria-label="Send"]')
+            for index in range(await buttons.count()):
+                item = buttons.nth(index)
+                if await item.is_visible() and await item.is_enabled():
+                    send_button = item
         except Exception:
-            continue
+            pass
+        if send_button is not None:
+            break
+        if attempt < 20:
+            await page.wait_for_timeout(250)
+    if _normalize_muse_text(await composer_value() or "") != expected_normalized:
+        raise MusePromptIncompleteError("Ô chat Muse đã thay đổi khi chờ nút gửi. Gateway chưa gửi tác vụ.")
+    print(f"[muse-batch] submit control={'Send' if send_button is not None else 'Enter'} "
+          f"wait_steps={attempt}", flush=True)
     if send_button is not None:
         # Once attempted, never fall back to Enter if click reports an error:
         # Muse may already have received it and a second submit would duplicate.
@@ -5433,8 +6001,13 @@ async def _viewer_more_options_button(page, selected_artifact_label: str | None 
                   let viewer = null;
                   let mediaViewer = null;
                   let inDialog = false;
+                  const closestDialog = element.closest('[role="dialog"], dialog, [aria-modal="true"]');
+                  if (closestDialog && visible(closestDialog)) {
+                    viewer = closestDialog;
+                    inDialog = true;
+                  }
                   let current = element;
-                  for (let depth = 0; current && current !== document.body && depth < 10; depth += 1, current = current.parentElement) {
+                  for (let depth = 0; !viewer && current && current !== document.body && depth < 10; depth += 1, current = current.parentElement) {
                     const role = (current.getAttribute('role') || '').toLowerCase();
                     const tag = (current.tagName || '').toLowerCase();
                     const cls = String(current.className || '').toLowerCase();
@@ -5490,6 +6063,26 @@ async def _viewer_more_options_button(page, selected_artifact_label: str | None 
     return None
 
 
+async def _named_video_card_menu(page, label: str):
+    """Pin a single card menu before opening the viewer can obscure it."""
+    name = _artifact_filename(label)
+    if not name or not _is_muse_specific_thread_url(str(page.url or "")):
+        return None
+    cards = await _artifact_buttons(page, "video")
+    matches = [card for card in cards if _artifact_filename(await _artifact_button_label(card)) == name]
+    if len(matches) != 1:
+        return None
+    handle = await matches[0].evaluate_handle("""card => {
+        for (let node = card.parentElement; node && node !== document.body; node = node.parentElement) {
+            const menus = node.querySelectorAll('button[aria-label="More options"]');
+            if (menus.length > 1 || node.matches('[aria-label="Chat messages"], [aria-label="Chat thread"]')) break;
+            if (menus.length === 1) return menus[0];
+        }
+        return null;
+    }""")
+    return handle.as_element()
+
+
 async def _prompt_artifact_more_options_buttons(
     page,
     submitted_text: str,
@@ -5523,7 +6116,6 @@ async def _prompt_artifact_more_options_buttons(
         try:
             if not await item.is_visible() or not await item.is_enabled():
                 continue
-            visible_candidates.append((index, item))
             details = await item.evaluate(
                 """(element, args) => {
                   const normalize = value => String(value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
@@ -5587,9 +6179,10 @@ async def _prompt_artifact_more_options_buttons(
                   let artifactCard = null;
                   let current = element.parentElement;
                   for (let depth = 0; current && current !== document.body && depth < 10; depth += 1, current = current.parentElement) {
+                    if (current.querySelectorAll('button[aria-label="More options"]').length > 1) break;
                     if (!visible(current)) continue;
                     const text = normalize(current.innerText || '');
-                    if (!text || text.length > 2400) continue;
+                    if (text.length > 2400) continue;
                     const controls = Array.from(current.querySelectorAll('button, [role="button"], a'));
                     const controlLabels = controls.map(control => normalize([
                       control.getAttribute('aria-label'), control.getAttribute('title'), control.innerText
@@ -5600,6 +6193,10 @@ async def _prompt_artifact_more_options_buttons(
                     const hasVideo = current.querySelector('video, source') !== null ||
                       Array.from(current.querySelectorAll('a[href]')).some(link =>
                         /\\.(mp4|webm|mov|m4v)(?:$|[?#])/i.test(link.href || ''));
+                    if (!hasVideo && controlLabels.some(label => /open generated image/.test(label)) &&
+                        !controlLabels.some(label => /open (?:generated|animated) video|space preview/.test(label))) {
+                      return {imageOnly: true};
+                    }
                     const labelMatches = (wantedLabel && (text.includes(wantedLabel) || controlLabels.some(label => label.includes(wantedLabel)))) ||
                       (wantedFilename && (text.includes(wantedFilename) || controlLabels.some(label => label.includes(wantedFilename))));
                     if ((hasArtifact || hasVideo) && (!wantedLabel || labelMatches)) {
@@ -5619,6 +6216,9 @@ async def _prompt_artifact_more_options_buttons(
                     "maxPromptLength": max([1800, *(len(target) + 500 for target in targets)]),
                 },
             )
+            if details.get("imageOnly"):
+                continue
+            visible_candidates.append((index, item))
             if details.get("matches"):
                 artifact_candidates.append((index, item))
             elif details.get("task_turn"):
@@ -5920,6 +6520,7 @@ async def _save_viewer_download(
     submitted_text: str | None = None,
     content_prompt: str | None = None,
     viewer_more_options_count: int = 0,
+    card_only: bool = False,
 ) -> str:
     """Download Muse's artifact from its viewer when the chat hides the media URL."""
     download_button = None
@@ -5928,7 +6529,7 @@ async def _save_viewer_download(
     download_errors = []
     embedded_body = None
     embedded_source = ""
-    download_timeout_ms = 45000 if media_type == "video" else 15000
+    download_timeout_ms = 15000 if card_only else (45000 if media_type == "video" else 15000)
     is_space_artifact = bool(
         media_type == "video"
         and re.search(r"\bspace\s*$", str(selected_artifact_label or ""), re.IGNORECASE)
@@ -5943,7 +6544,7 @@ async def _save_viewer_download(
             # its HTML export still contains the valid MP4. Fall back in this
             # same retrieval attempt instead of deferring the whole task.
             download_errors.append(str(exc)[:180])
-    if download is None and not is_space_artifact:
+    if download is None and not is_space_artifact and not card_only:
         download_button = await _viewer_download_button(page, selected_artifact_label)
     if download is None and download_button is not None:
         try:
@@ -5974,7 +6575,7 @@ async def _save_viewer_download(
         except Exception as exc:
             download_errors.append(str(exc)[:180])
 
-    if download is None and embedded_body is None and media_type == "video":
+    if download is None and embedded_body is None and media_type in {"image", "video"}:
         menu_candidates = list(more_options_buttons or [])
         if more_options_button is not None:
             menu_candidates.insert(0, more_options_button)
@@ -5985,7 +6586,7 @@ async def _save_viewer_download(
             if viewer_more_options_button is not None:
                 menu_candidates.append(viewer_more_options_button)
                 viewer_more_options_count = 1
-        if not menu_candidates and submitted_text:
+        if not menu_candidates and submitted_text and media_type == "video":
             menu_candidates = await _prompt_artifact_more_options_buttons(
                 page,
                 submitted_text,
@@ -6023,12 +6624,25 @@ async def _save_viewer_download(
                         pass
                     continue
                 more_options_button = candidate_button
+                menu_btn_label = ""
+                try:
+                    menu_btn_label = " ".join((
+                        str(await menu_download_button.get_attribute("aria-label") or ""),
+                        str(await menu_download_button.inner_text() or ""),
+                    )).strip().casefold()
+                except Exception:
+                    menu_btn_label = ""
+                item_download_timeout_ms = (
+                    min(download_timeout_ms, 15000)
+                    if ("save" in menu_btn_label and "download" not in menu_btn_label)
+                    else download_timeout_ms
+                )
                 print(
                     f"[muse-batch] More options candidate {index + 1}/"
-                    f"{len(menu_candidates)} có Download; đang tải video",
+                    f"{len(menu_candidates)} có Download/Save; đang tải {media_type}",
                     flush=True,
                 )
-                async with page.expect_download(timeout=download_timeout_ms) as pending_download:
+                async with page.expect_download(timeout=item_download_timeout_ms) as pending_download:
                     await _click_muse_control(menu_download_button, timeout_ms=5000)
                 download = await pending_download.value
                 temp_path = await download.path()
@@ -6101,7 +6715,7 @@ async def _save_viewer_download(
             download = None
             temp_path = None
 
-    if download is None and embedded_body is None and media_type == "video":
+    if download is None and embedded_body is None and media_type == "video" and not card_only:
         try:
             download, temp_path = await _download_artifact_video_link(
                 page,
@@ -6113,7 +6727,7 @@ async def _save_viewer_download(
 
     if download is None and embedded_body is None:
         details = "; ".join(error for error in download_errors if error)
-        if not download_button and media_type != "video":
+        if not details and not download_button and media_type != "video":
             details = "Không tìm thấy nút tải trong viewer."
         elif not details:
             details = "Không tìm thấy nút Download phù hợp trong viewer."
@@ -6426,6 +7040,16 @@ async def _open_new_muse_side_chat(page, task_id: str, on_conversation_url=None)
     )
 
 
+def _is_low_res_image_preview(candidate: dict | None, min_long_edge: int = 1024) -> bool:
+    """Return True when a DOM image candidate looks like a small preview thumbnail (e.g. 498x280)."""
+    if not isinstance(candidate, dict):
+        return False
+    width = int(candidate.get("width") or 0)
+    height = int(candidate.get("height") or 0)
+    long_edge = max(width, height)
+    return 0 < long_edge < min_long_edge
+
+
 async def generate_muse_media(
     context,
     *,
@@ -6459,6 +7083,8 @@ async def generate_muse_media(
         )
     page = None
     thread_url_listener = None
+    video_response_listener = None
+    captured_video_urls: list[str] = []
     open_pages = []
     for candidate in list(getattr(context, "pages", []) or []):
         try:
@@ -6544,8 +7170,27 @@ async def generate_muse_media(
                 flush=True,
             )
         thread_url_listener = _watch_muse_thread_url(
-            page, task_id, on_conversation_url=on_conversation_url
+            page, task_id, on_conversation_url=None if resume_only else on_conversation_url
         )
+        if media_type == "video" and hasattr(page, "on"):
+            def _on_video_response(response):
+                try:
+                    headers = getattr(response, "headers", None) or {}
+                    ctype = headers.get("content-type") or headers.get("Content-Type") or ""
+                    clen = headers.get("content-length") or headers.get("Content-Length")
+                    resp_url = str(getattr(response, "url", "") or "")
+                    if _is_capturable_video_response(getattr(response, "status", 0), resp_url, ctype, clen):
+                        if resp_url in captured_video_urls:
+                            captured_video_urls.remove(resp_url)
+                        captured_video_urls.append(resp_url)
+                except Exception:
+                    pass
+
+            try:
+                page.on("response", _on_video_response)
+                video_response_listener = _on_video_response
+            except Exception:
+                video_response_listener = None
         if resume_only:
             await page.wait_for_timeout(1800)
         body_text = (
@@ -6564,7 +7209,7 @@ async def generate_muse_media(
                     break
             except Exception:
                 continue
-        if "log in or create an account" in body_text or sign_in_input_visible:
+        if _muse_login_screen_visible(body_text) or sign_in_input_visible:
             raise MuseLoginRequiredError(
                 "Tài khoản được Gateway chọn chưa đăng nhập Muse. Hãy đăng nhập Muse trong Chromium của tài khoản tại Tài khoản Seedance rồi gửi lại batch."
             )
@@ -6573,6 +7218,14 @@ async def generate_muse_media(
         if not resume_only:
             # /thread/new is the creation route. Muse assigns the concrete
             # /thread/<id> URL as the prompt is submitted.
+            try:
+                await page.wait_for_function(
+                    r"""() => /Muse\s+(Connected|Idle)\b/i.test(document.body.innerText)""",
+                    timeout=5000,
+                )
+            except Exception:
+                # Narrow layouts hide the activity panel and connection text.
+                pass
             composer = await _visible_composer(page)
             if composer is None:
                 raise MuseGenerationError(
@@ -6623,6 +7276,8 @@ async def generate_muse_media(
                         f"Không thể xác nhận ảnh tham chiếu trong khung chat Muse: {str(exc)[:320]}"
                     ) from exc
 
+        if resume_only and _muse_page_route(page.url) != _muse_page_route(conversation_url):
+            raise MusePromptNotVisibleError("Muse chuyển hướng khỏi hội thoại đã lưu. Chưa chọn tệp.")
         resume_thread_scoped = resume_only and _is_muse_specific_thread_url(str(page.url or ""))
         prompt_confirmed = not resume_only or resume_thread_scoped
         if resume_thread_scoped:
@@ -6709,13 +7364,17 @@ async def generate_muse_media(
         min_timeout_sec = 1 if resume_only else 15
         deadline = loop_started_at + max(min_timeout_sec, int(timeout_sec))
         artifact_opened = False
+        artifact_opened_at = 0.0
+        first_artifact_opened_at = 0.0
+        total_artifact_download_attempts = 0
         selected_artifact_label = str(selected_artifact_label or "").strip() or None
         download_attempts = 0
         next_download_retry_at = 0.0
-        failed_video_sources = set()
+        failed_media_sources = set()
+        tried_card_menu = False
+        refreshed_thread = False
+        empty_thread_reads = 0
         last_progress_log = 0.0
-        video_result_url_retry_count = 0
-        skip_next_poll_delay = False
         initial_controls = await _muse_generation_control_state(page)
         stop_button_seen = initial_controls.get("stop") is True
         generation_finished = False
@@ -6725,11 +7384,7 @@ async def generate_muse_media(
                 flush=True,
             )
         while time.monotonic() < deadline:
-            if skip_next_poll_delay:
-                poll_delay_ms = 0
-                skip_next_poll_delay = False
-            else:
-                poll_delay_ms = 1500 if generation_finished else (2000 if stop_button_seen else 5000)
+            poll_delay_ms = 1500 if generation_finished else (2000 if stop_button_seen else 5000)
             await page.wait_for_timeout(poll_delay_ms)
             controls = await _muse_generation_control_state(page)
             if controls.get("stop") is True:
@@ -6758,6 +7413,8 @@ async def generate_muse_media(
                     controls = confirmed_controls
             generation_ready = not stop_button_seen or generation_finished
             current_url = str(page.url or "")
+            if resume_only and _muse_page_route(current_url) != _muse_page_route(conversation_url):
+                raise MusePromptNotVisibleError("Hội thoại Muse đã thay đổi trong lúc kiểm tra kết quả.")
             if _is_muse_specific_thread_url(current_url) and on_conversation_url:
                 try:
                     on_conversation_url(current_url)
@@ -6785,8 +7442,32 @@ async def generate_muse_media(
                         "Muse yêu cầu gửi lại đầy đủ prompt hoặc ảnh tham chiếu; "
                         "Gateway dừng tác vụ và không tự trả lời thay bạn."
                     )
+            only_drafts = False
             if generation_ready and (not resume_only or prompt_confirmed) and not artifact_opened:
+                cards = None
+                card_label = selected_artifact_label
+                if media_type == "video" and not card_label:
+                    available = await _artifact_buttons(page, "video")
+                    cards = [
+                        card for card in available
+                        if not _partial_video_card(await _artifact_button_label(card), duration)
+                    ]
+                    if not cards:
+                        await _check_video_refusal(page, match_instruction, prompt)
+                        # Keep checking errors and refreshing the thread without
+                        # opening a short draft's download menu.
+                        only_drafts = bool(available)
+                    elif len(cards) == 1:
+                        label = await _artifact_button_label(cards[0])
+                        if _normalize_muse_text(label) not in artifact_signatures:
+                            card_label = label
                 try:
+                    if media_type == "video" and (cards or card_label):
+                        # Exclude a previous player already open in a split pane.
+                        seen.update(
+                            item["src"] for item in current.get("videos", [])
+                            if str(item.get("src") or "").startswith("blob:")
+                        )
                     opened_artifact_label = await _open_new_artifact(
                         page,
                         prompt,
@@ -6796,6 +7477,7 @@ async def generate_muse_media(
                         artifact_signatures,
                         submitted_text=match_instruction,
                         allow_partial=resume_only,
+                        available_buttons=cards,
                         selected_artifact_label=(
                             selected_artifact_label if resume_only else None
                         ),
@@ -6808,13 +7490,23 @@ async def generate_muse_media(
                         ),
                     )
                     if opened_artifact_label:
+                        same_artifact = bool(
+                            selected_artifact_label
+                            and _normalize_muse_text(opened_artifact_label)
+                            == _normalize_muse_text(selected_artifact_label)
+                        )
                         selected_artifact_label = str(opened_artifact_label)[:500]
                         artifact_opened = True
+                        artifact_opened_at = time.monotonic()
                         # Earlier chat-menu attempts may have run before Muse
-                        # published the card. Give the newly opened artifact
-                        # its own bounded retrieval attempts, exactly once.
-                        download_attempts = 0
-                        next_download_retry_at = 0.0
+                        # published the card. Reset attempt counters only for a
+                        # newly selected card so Escape/reopen loops cannot hide
+                        # stalled downloads from the reload/fail-fast guards.
+                        if not same_artifact or first_artifact_opened_at == 0.0:
+                            first_artifact_opened_at = artifact_opened_at
+                            download_attempts = 0
+                            total_artifact_download_attempts = 0
+                            next_download_retry_at = 0.0
                         if on_artifact_selected:
                             try:
                                 on_artifact_selected(selected_artifact_label)
@@ -6825,7 +7517,24 @@ async def generate_muse_media(
                             and re.search(r"\bspace\s*$", selected_artifact_label, re.IGNORECASE)
                         )
                         if not is_opened_space:
-                            for _ in range(10):
+                            if media_type == "video":
+                                # Wait for metadata before opening a menu which
+                                # would cover the player or replace the dialog.
+                                try:
+                                    await page.wait_for_function(
+                                        """() => Array.from(document.querySelectorAll(
+                                            '[aria-label="Video player"] video, ' +
+                                            '[aria-label="Trình phát video"] video'
+                                        )).some(v => v.currentSrc && v.videoWidth && v.videoHeight)""",
+                                        timeout=5000,
+                                    )
+                                except Exception:
+                                    # Older viewers have only a download menu.
+                                    pass
+                            max_viewer_wait_steps = 40 if media_type == "video" else 10
+                            viewer_wait_ms = 500 if media_type == "video" else 250
+                            triggered_lazy_play = False
+                            for wait_idx in range(max_viewer_wait_steps):
                                 viewer_snap = await _media_snapshot(page, prompt)
                                 if _visible_viewer_sources(
                                     viewer_snap,
@@ -6834,15 +7543,26 @@ async def generate_muse_media(
                                     selected_artifact_label=selected_artifact_label,
                                 ):
                                     break
+                                if await _viewer_download_button(page, selected_artifact_label) is not None:
+                                    break
                                 if (
-                                    await _viewer_download_button(page, selected_artifact_label) is not None
-                                    or (
-                                        media_type == "video"
-                                        and await _viewer_more_options_button(page, selected_artifact_label) is not None
-                                    )
+                                    media_type != "video"
+                                    and await _viewer_more_options_button(page, selected_artifact_label) is not None
                                 ):
                                     break
-                                await page.wait_for_timeout(250)
+                                if media_type == "video" and not triggered_lazy_play and wait_idx == 12:
+                                    triggered_lazy_play = True
+                                    try:
+                                        lazy_target = page.locator(
+                                            '[role="dialog"] [aria-label*="video" i], '
+                                            '[role="dialog"] [aria-label*="play" i], '
+                                            '[role="dialog"] img'
+                                        ).first
+                                        if await lazy_target.count() and await lazy_target.is_visible():
+                                            await lazy_target.click(timeout=2000)
+                                    except Exception:
+                                        pass
+                                await page.wait_for_timeout(viewer_wait_ms)
                 except MuseAmbiguousArtifactError:
                     raise
                 except Exception as exc:
@@ -6867,12 +7587,52 @@ async def generate_muse_media(
                     media_type,
                     selected_artifact_label=selected_artifact_label,
                 )
+                candidates = [
+                    candidate for candidate in candidates
+                    if str(candidate.get("src") or "") not in failed_media_sources
+                ]
                 if media_type == "video":
-                    candidates = [
-                        candidate for candidate in candidates
-                        if str(candidate.get("src") or "") not in failed_video_sources
-                    ]
-            if candidates:
+                    if not candidates and captured_video_urls:
+                        for captured_url in reversed(captured_video_urls):
+                            if (captured_url not in seen and captured_url not in failed_media_sources
+                                    and _artifact_filename(selected_artifact_label or "")
+                                    and _artifact_filenames_match(captured_url, selected_artifact_label)):
+                                candidates = [{
+                                    "src": captured_url,
+                                    "kind": "video",
+                                    "content_type": "video/mp4",
+                                    "area": 0,
+                                    "viewer_scoped": False,
+                                }]
+                                break
+            # Do not save a low-resolution preview thumbnail (e.g. 498x280 / 498x885)
+            # when the viewer exposes a Download / More options button that yields the
+            # original full-resolution asset (e.g. 2048x1152 / 1152x2048).
+            prefer_viewer_download = False
+            if (
+                candidates
+                and media_type == "image"
+                and artifact_opened
+                and not is_space_artifact
+                and _is_low_res_image_preview(candidates[0])
+                and download_attempts < (5 if artifact_opened else 3)
+            ):
+                try:
+                    has_dl = (
+                        await _viewer_download_button(page, selected_artifact_label) is not None
+                        or await _viewer_more_options_button(page, selected_artifact_label) is not None
+                    )
+                except Exception:
+                    has_dl = False
+                if has_dl:
+                    prefer_viewer_download = True
+                    print(
+                        f"[muse-batch] skipping low-res preview candidate "
+                        f"({candidates[0].get('width')}x{candidates[0].get('height')}) "
+                        f"to prefer original Download task={task_id}",
+                        flush=True,
+                    )
+            if candidates and not prefer_viewer_download:
                 try:
                     result_url = await _save_candidate(
                         context,
@@ -6894,17 +7654,76 @@ async def generate_muse_media(
                 ):
                     raise
                 except Exception as exc:
-                    if media_type != "video":
-                        raise
+                    # A revoked image blob can still be saved via the viewer menu.
                     failed_source = str(candidates[0].get("src") or "")
                     if failed_source:
-                        failed_video_sources.add(failed_source)
+                        failed_media_sources.add(failed_source)
                     print(
-                        f"[muse-batch] direct video source failed task={task_id} "
+                        f"[muse-batch] direct {media_type} source failed task={task_id} "
                         f"artifact={str(selected_artifact_label or '')[:120]!r}; "
                         f"trying viewer download fallback: {str(exc)[:180]}",
                         flush=True,
                     )
+            if generation_ready and prompt_confirmed and not artifact_opened and not selected_artifact_label:
+                saved_url = conversation_url if resume_only else saved_conversation_url
+                now = time.monotonic()
+                if _should_refresh_empty_thread(
+                    media_type, empty_thread_reads, now - loop_started_at, deadline - now,
+                    current_url, saved_url, controls.get("stop"),
+                ):
+                    empty_thread_reads += 1
+                    try:
+                        await page.goto(saved_url, wait_until="commit", timeout=15000)
+                        await page.wait_for_timeout(1800)
+                    except Exception:
+                        if page.is_closed() or _muse_page_route(page.url) != _muse_page_route(saved_url):
+                            raise
+                    next_download_retry_at = 0.0
+                    continue
+            if (
+                media_type == "video" and generation_ready
+                and selected_artifact_label
+                and not refreshed_thread
+                # Some cards never mount a player or any download controls.
+                # The attempt counter stays at zero in that case.
+                and (total_artifact_download_attempts >= 2 or not current.get("viewer_scoped"))
+                and first_artifact_opened_at > 0
+                and (time.monotonic() - first_artifact_opened_at) >= 45.0
+                and (deadline - time.monotonic()) > 30
+                and _is_muse_specific_thread_url(current_url)
+            ):
+                saved_url = conversation_url if resume_only else saved_conversation_url
+                if (_is_muse_specific_thread_url(saved_url)
+                        and _muse_page_route(current_url) == _muse_page_route(saved_url)):
+                    refreshed_thread = True
+                    print(
+                        f"[muse-batch] reloading thread once after stalled video download task={task_id}",
+                        flush=True,
+                    )
+                    if not current.get("viewer_scoped") and hasattr(page, "set_viewport_size"):
+                        # A compact viewport opens the modal video player instead of
+                        # the side panel that failed to mount on the first try.
+                        try:
+                            await page.set_viewport_size({"width": 1090, "height": 820})
+                        except Exception:
+                            pass  # The same-thread reload also works in a fixed viewport.
+                    await page.goto(saved_url, wait_until="commit", timeout=15000)
+                    await page.wait_for_timeout(2500)
+                    artifact_opened = False
+                    artifact_opened_at = 0.0
+                    download_attempts = 0
+                    next_download_retry_at = 0.0
+                    continue
+            if (
+                media_type == "video"
+                and generation_ready
+                and refreshed_thread
+                and selected_artifact_label
+                and first_artifact_opened_at > 0
+                and (time.monotonic() - first_artifact_opened_at) >= 120.0
+                and download_attempts >= 2
+            ):
+                raise MuseVideoArtifactStalledError()
             max_download_attempts = 5 if artifact_opened else 3
             if generation_ready and download_attempts < max_download_attempts and time.monotonic() >= next_download_retry_at:
                 download_button = None
@@ -6912,13 +7731,15 @@ async def generate_muse_media(
                 prompt_more_options_buttons = []
                 if artifact_opened and not is_space_artifact:
                     download_button = await _viewer_download_button(page, selected_artifact_label)
-                    if media_type == "video":
+                    if download_button is None or media_type == "video":
                         viewer_more_options_button = await _viewer_more_options_button(
                             page, selected_artifact_label
                         )
                 should_scan_prompt_menus = (
                     media_type == "video"
+                    and not only_drafts
                     and not is_space_artifact
+                    and not (artifact_opened and (time.monotonic() - artifact_opened_at) < 25.0)
                     and (
                         artifact_opened
                         or bool(selected_artifact_label)
@@ -6926,7 +7747,19 @@ async def generate_muse_media(
                         or (resume_only and (time.monotonic() - loop_started_at) >= 30)
                     )
                 )
-                if should_scan_prompt_menus:
+                named_card_menu = None
+                if (should_scan_prompt_menus and not tried_card_menu and selected_artifact_label
+                        and download_button is None and viewer_more_options_button is None
+                        and not current.get("viewer_scoped")):
+                    try:
+                        named_card_menu = await _named_video_card_menu(page, selected_artifact_label)
+                    except Exception:
+                        # A rerender may replace the card while resolving its menu.
+                        named_card_menu = None
+                if named_card_menu is not None:
+                    tried_card_menu = True
+                    prompt_more_options_buttons = [named_card_menu]
+                elif should_scan_prompt_menus:
                     prompt_more_options_buttons = await _prompt_artifact_more_options_buttons(
                         page,
                         match_instruction,
@@ -6937,14 +7770,13 @@ async def generate_muse_media(
                     await _artifact_video_download_link(page)
                     if media_type == "video" and artifact_opened else None
                 )
-                should_attempt_download = embedded_download_link is not None or download_button is not None or (
-                    media_type == "video" and (
-                        viewer_more_options_button is not None
-                        or bool(prompt_more_options_buttons)
-                    )
+                should_attempt_download = (
+                    embedded_download_link is not None or download_button is not None
+                    or viewer_more_options_button is not None or bool(prompt_more_options_buttons)
                 )
                 if should_attempt_download:
                     download_attempts += 1
+                    total_artifact_download_attempts += 1
                     try:
                         result_url = await _save_viewer_download(
                             page,
@@ -6961,6 +7793,7 @@ async def generate_muse_media(
                             submitted_text=match_instruction,
                             content_prompt=prompt,
                             viewer_more_options_count=(1 if viewer_more_options_button is not None else 0),
+                            card_only=named_card_menu is not None,
                         )
                         return await confirm_created_thread_url(result_url)
                     except MuseGenerationError as exc:
@@ -6995,6 +7828,7 @@ async def generate_muse_media(
                                     after_fail_snap = await _media_snapshot(page, prompt)
                                     if after_fail_snap.get("viewer_scoped") is not True:
                                         artifact_opened = False
+                                        artifact_opened_at = 0.0
                                 except Exception:
                                     pass
             try:
@@ -7016,10 +7850,8 @@ async def generate_muse_media(
                 )
             if _muse_credit_exhausted(current_response):
                 raise MuseCreditExhaustedError(current_response)
-            if media_type == "video":
-                daily_limit_text = current_response or text[-3000:]
-                if _muse_video_daily_limit_reached(daily_limit_text):
-                    raise MuseVideoDailyLimitError(daily_limit_text)
+            if media_type == "video" and not artifact_opened and not selected_artifact_label:
+                _check_muse_video_limit(current_response, _normalize_muse_text(match_instruction))
             if media_type == "video" and (
                 _muse_upstream_video_failure(current_response) or _muse_upstream_video_failure(text[-3000:])
             ):
@@ -7028,26 +7860,14 @@ async def generate_muse_media(
                 _muse_reference_image_refusal(current_response) or _muse_reference_image_refusal(text[-3000:])
             ):
                 raise MuseReferenceImageRefusalError(current_response or text[-3000:])
-            prompt_refusal = _muse_video_refusal_kind(current_response) or _muse_video_refusal_kind(text[-3000:])
-            if prompt_refusal == "request_refused":
-                if (
-                    media_type == "video"
-                    and video_result_url_retry_count < MUSE_VIDEO_RESULT_URL_RETRY_LIMIT
-                ):
-                    video_result_url_retry_count += 1
-                    print(
-                        f"[muse-batch] no result_url yet after Muse refusal-like response; "
-                        f"retrying artifact/result retrieval task={task_id} "
-                        f"attempt={video_result_url_retry_count}/"
-                        f"{MUSE_VIDEO_RESULT_URL_RETRY_LIMIT} after "
-                        f"{MUSE_VIDEO_RESULT_URL_RETRY_DELAY_MS // 1000}s",
-                        flush=True,
-                    )
-                    await page.wait_for_timeout(MUSE_VIDEO_RESULT_URL_RETRY_DELAY_MS)
-                    skip_next_poll_delay = True
-                    continue
-                refusal_excerpt = re.sub(r"\s+", " ", current_response or text[-3000:]).strip()[:300]
-                raise MusePromptRefusalError(refusal_excerpt)
+            if media_type == "image" and not artifact_opened and not selected_artifact_label and _image_blocked_without_output(
+                current_response, match_instruction
+            ):
+                raise MuseImageSafetyBlockError(response_excerpt=current_response)
+            if media_type == "image" and (
+                _muse_video_refusal_kind(current_response) or _muse_video_refusal_kind(text[-3000:])
+            ) == "request_refused":
+                raise MusePromptRefusalError(current_response or text[-3000:])
             if media_type == "image" and any(phrase in (current_response or text[-3000:]) for phrase in (
                 "can't generate image", "cannot generate image", "can't create image",
                 "cannot create image", "image generation isn't available",
@@ -7056,9 +7876,15 @@ async def generate_muse_media(
                 raise MuseUnsupportedMediaError(
                     "Muse không bật tạo ảnh cho phiên/tài khoản này; các prompt ảnh còn lại chưa được gửi."
                 )
-            if any(phrase in text[-1800:] for phrase in (
-                "couldn't create", "could not create", "something went wrong", "try again later",
-            )):
+            norm_instruction = _normalize_muse_text(match_instruction)
+            failure_surface = current_response or ""
+            if failure_surface and any(
+                phrase in failure_surface and phrase not in norm_instruction
+                for phrase in (
+                    "couldn't create", "could not create", "something went wrong", "try again later",
+                    "failed to generate", "unable to generate",
+                )
+            ):
                 raise MuseGenerationError("Muse chưa tạo được media; hãy kiểm tra phản hồi trên profile rồi thử lại.")
             elapsed = max(0, int(timeout_sec - max(0, deadline - time.monotonic())))
             if time.monotonic() - last_progress_log >= 30:
@@ -7104,6 +7930,11 @@ async def generate_muse_media(
             raise MuseImageRenderTimeoutError(timeout_sec)
         raise MuseUntrackedRenderPendingError(media_type, timeout_sec)
     finally:
+        if video_response_listener:
+            try:
+                page.remove_listener("response", video_response_listener)
+            except Exception:
+                pass
         if thread_url_listener:
             try:
                 page.remove_listener("framenavigated", thread_url_listener)

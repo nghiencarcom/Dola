@@ -76,6 +76,8 @@ class ConversationCaptureTests(unittest.IsolatedAsyncioTestCase):
              patch.object(worker, "_set_default_chat_mode_pro", AsyncMock()), \
              patch.object(worker, "_select_chat_pro", AsyncMock()), \
              patch.object(worker, "_select_chat_mode", AsyncMock()), \
+             patch.object(worker, "_enter_native_video_composer", AsyncMock()), \
+             patch.object(worker, "_select_combined_ratio_and_duration", AsyncMock(return_value=True)), \
              patch.object(worker, "_open_fresh_chat", AsyncMock()), \
              patch.object(worker, "_wait_for_prompt_editor", AsyncMock()), \
              patch.object(worker, "attach_reference_images", AsyncMock()), \

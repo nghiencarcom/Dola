@@ -22,6 +22,174 @@ class _FakeLocatorList:
 
 
 class MuseVideoDownloadDialogTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resume_stops_on_quota_before_downloading_short_draft(self):
+        url = "https://muse.ai/thread/a193b905-b397-49f4-b992-6f01e9cfc1d6"
+        prompt = "Snow at night on a mountain"
+        html = (
+            f'<div aria-label="Chat messages"><p>{prompt}</p>'
+            '<button aria-label="Open animated video clip-part1-10s.mp4">'
+            'Video duration: 0:10</button>'
+            '<p>You’ve reached your weekly video generation limit.</p></div>'
+        )
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            try:
+                context = await browser.new_context()
+                await context.route("**/*", lambda route: route.fulfill(content_type="text/html", body=html))
+                page = await context.new_page()
+                await page.goto(url)
+                self.assertEqual(len(await muse_batch._artifact_buttons(page, "video")), 1)
+                with tempfile.TemporaryDirectory() as folder, patch.object(
+                    muse_batch, "_save_viewer_download", new=AsyncMock()
+                ) as save:
+                    with self.assertRaises(muse_batch.MuseVideoWeeklyLimitError):
+                        await muse_batch.generate_muse_media(
+                            context, media_type="video", prompt=prompt, task_id="draft",
+                            account_email="test@example.com", download_dir=folder,
+                            duration=15, ratio="16:9", resume_only=True, reuse_muse_page=True,
+                            conversation_url=url, submitted_instruction=prompt, timeout_sec=15,
+                        )
+                    save.assert_not_awaited()
+            finally:
+                await browser.close()
+
+    async def test_video_safety_block_only_for_current_chat_with_no_file(self):
+        prompt = "Create a fifteen second video of a forest."
+        refusal = (
+            "Video chưa tạo được — cả hai đoạn render đều bị công cụ video "
+            "chặn ở bước kiểm tra an toàn, nên không có file MP4 nào để gửi."
+        )
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            try:
+                page = await browser.new_page()
+                for chat in (
+                    f"{refusal} {prompt} Đang tạo video",
+                    f"{prompt} Một đoạn bị chặn ở bước kiểm tra an toàn, đang thử lại.",
+                    f"{prompt} Đang tạo video",
+                ):
+                    await page.set_content(
+                        f'<div aria-label="Chat messages">{chat}</div><aside>{refusal}</aside>'
+                    )
+                    await muse_batch._check_video_refusal(page, prompt, prompt)
+                await page.set_content(
+                    f'<div aria-label="Chat messages">You: {prompt}<p>Đang tạo video</p>'
+                    f'<p>{refusal}</p><button aria-label="Open generated image sheet"></button></div>'
+                )
+                with self.assertRaises(muse_batch.MuseVideoSafetyBlockError) as caught:
+                    await muse_batch._check_video_refusal(page, prompt, prompt)
+                self.assertEqual(caught.exception.failure_code, "MUSE_VIDEO_SAFETY_BLOCKED")
+                self.assertFalse(server._muse_poll_exception_is_transient(caught.exception))
+                await page.set_content(
+                    f'<div aria-label="Chat messages">You: {prompt}<p>Video không tạo được — '
+                    'hệ thống chặn lần tạo 15s 16:9 này ở bước kiểm tra an toàn, '
+                    'nên không có MP4 để gửi.</p></div>'
+                )
+                with self.assertRaises(muse_batch.MuseVideoSafetyBlockError):
+                    await muse_batch._check_video_refusal(page, prompt, prompt)
+            finally:
+                await browser.close()
+
+    async def test_block_with_collapsed_long_prompt_and_intervening_status(self):
+        prompt = "SHOT DESCRIPTION (action and camera sequence): " + "Snow at night. " * 220
+        reply = (
+            "Cảnh này chưa tạo được video: hệ thống tạo video đã chặn yêu cầu, "
+            "nên chưa có file MP4 5 giây, 16:9 để gửi."
+        )
+        page = MagicMock()
+        page.evaluate = AsyncMock(return_value=f"You: User prompt: {prompt[:500]} Đang tạo video. {reply}")
+        with self.assertRaises(muse_batch.MuseVideoSafetyBlockError):
+            await muse_batch._check_video_refusal(page, "User prompt: " + prompt, prompt)
+
+    def test_safety_check_requires_related_no_output_and_block(self):
+        for text in (
+            "Chưa có file MP4, đang tạo video.",
+            "Yêu cầu bị chặn ở lần đầu. Video đã tạo xong.",
+            "Không tạo được video do lỗi mạng.",
+            "Không có file MP4. " + "a" * 300 + " Hệ thống tạo video đã chặn yêu cầu.",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(muse_batch._video_blocked_without_output(text, "Snow at night"))
+        quoted = "Hệ thống tạo video đã chặn yêu cầu, chưa có file MP4."
+        self.assertFalse(muse_batch._video_blocked_without_output(quoted, quoted))
+
+    async def test_video_menu_skips_image_card_but_keeps_adjacent_video(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            try:
+                page = await browser.new_page()
+                await page.set_content("""
+                    <div><p>Snow at night</p>
+                        <div><button aria-label="Open generated image sheet">Image</button>
+                            <button aria-label="More options" id="image">...</button></div>
+                        <div><button aria-label="Open animated video snow.mp4">Video</button>
+                            <button aria-label="More options" id="video">...</button></div>
+                    </div>
+                """)
+                menus = await muse_batch._prompt_artifact_more_options_buttons(
+                    page, "Snow at night", "Snow at night"
+                )
+                self.assertEqual([await menu.get_attribute("id") for menu in menus], ["video"])
+            finally:
+                await browser.close()
+
+    async def test_video_refusal_and_weekly_quota_stop_without_waiting(self):
+        page = MagicMock()
+        prompt = "Create a video of the snowy porch."
+        for reply, expected in (
+            ("Chưa dựng được video này — công cụ tạo video đã chặn cảnh và không xuất ra file MP4 nào.",
+             muse_batch.MuseVideoSafetyBlockError),
+            ("You’ve reached your weekly video generation limit. Upgrade now to create more videos.",
+             muse_batch.MuseVideoWeeklyLimitError),
+            ("Video chưa tạo được — giới hạn tạo video trong 7 ngày đã hết, nên không có file MP4.",
+             muse_batch.MuseVideoWeeklyLimitError),
+            ("Ngân sách tạo video tuần này đã hết, nên chưa có file MP4 nào.",
+             muse_batch.MuseVideoWeeklyLimitError),
+            ("Dịch vụ tạo video tạm không khả dụng cho tài khoản. Không có MP4 nào được tạo.",
+             muse_batch.MuseVideoUnavailableError),
+            ("Tôi không thể tạo video này. Hãy chọn nội dung khác.", muse_batch.MuseVideoRefusedError),
+            ("I can’t generate this video.", muse_batch.MuseVideoRefusedError),
+        ):
+            with self.subTest(reply=reply):
+                page.evaluate = AsyncMock(return_value=f"{prompt} {reply}")
+                with self.assertRaises(expected):
+                    await muse_batch._check_video_refusal(page, prompt, prompt)
+                page.wait_for_timeout.assert_not_called()
+        for reply in (
+            "Chưa có file MP4. Hệ thống tạo video đã chặn cảnh đầu, đang thử lại.",
+            "I cannot generate this video yet, still rendering.",
+            "Đang tạo video 5 giây.",
+        ):
+            page.evaluate = AsyncMock(return_value=f"{prompt} {reply}")
+            await muse_batch._check_video_refusal(page, prompt, prompt)
+
+    def test_do_not_select_short_part_one_as_final_video(self):
+        label = "Open animated video orin-mira-part1-10s-16x9.mp4 Video duration: 0:10"
+        self.assertTrue(muse_batch._partial_video_card(label, 15))
+        self.assertFalse(muse_batch._partial_video_card(label, 10))
+        self.assertFalse(muse_batch._partial_video_card(label.replace("part1", "final"), 15))
+
+    async def test_card_menu_scoped_to_exact_file(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            try:
+                page = await browser.new_page()
+                await page.route("https://muse.ai/**", lambda route: route.fulfill(
+                    content_type="text/html", body="""
+                    <div aria-label="Chat messages">
+                      <div><button aria-label="Open animated video first.mp4"></button>
+                        <button aria-label="More options" id="first"></button></div>
+                      <div><button aria-label="Open animated video snow.mp4"></button>
+                        <button aria-label="More options" id="snow"></button></div>
+                    </div>"""
+                ))
+                await page.goto("https://muse.ai/thread/a193b905-b397-49f4-b992-6f01e9cfc1d6")
+                menu = await muse_batch._named_video_card_menu(page, "Open animated video snow.mp4")
+                self.assertEqual(await menu.get_attribute("id"), "snow")
+                self.assertIsNone(await muse_batch._named_video_card_menu(page, "missing.mp4"))
+            finally:
+                await browser.close()
+
     async def test_viewer_more_options_prefers_dialog_over_background_chat_card(self):
         # Background chat card also has a visible <video> thumbnail, so both
         # return in_viewer=True; only the dialog button has in_dialog=True.
@@ -57,6 +225,55 @@ class MuseVideoDownloadDialogTests(unittest.IsolatedAsyncioTestCase):
             "Open animated video snowy-alley-vit-cha-meo-me-den-9x16-5s.mp4",
         )
         self.assertIs(found, dialog_btn)
+
+    async def test_viewer_more_options_detects_deeply_nested_dialog_button(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            try:
+                page = await browser.new_page()
+                nesting_open = "".join("<div>" for _ in range(14))
+                nesting_close = "".join("</div>" for _ in range(14))
+                await page.route("https://muse.ai/**", lambda route: route.fulfill(
+                    content_type="text/html",
+                    body=(
+                        f'<div role="dialog" style="width:800px;height:600px;display:block;">'
+                        f'{nesting_open}<button aria-label="More options" id="deep-btn">...</button>{nesting_close}'
+                        f'</div>'
+                    ),
+                ))
+                await page.goto("https://muse.ai/thread/a193b905-b397-49f4-b992-6f01e9cfc1d6")
+                found = await muse_batch._viewer_more_options_button(page, "Open animated video deep.mp4")
+                self.assertIsNotNone(found)
+                self.assertEqual(await found.get_attribute("id"), "deep-btn")
+            finally:
+                await browser.close()
+
+    def test_capturable_video_response_filters_avatars_and_non_video(self):
+        self.assertTrue(
+            muse_batch._is_capturable_video_response(
+                200, "https://cdn.muse.ai/out/clip.mp4", "video/mp4", "1500000"
+            )
+        )
+        self.assertTrue(
+            muse_batch._is_capturable_video_response(
+                206, "https://cdn.muse.ai/out/clip.mp4", "application/octet-stream", "500000"
+            )
+        )
+        self.assertFalse(
+            muse_batch._is_capturable_video_response(
+                200, "https://cdn.muse.ai/avatar.mp4", "video/mp4", "120000"
+            )
+        )
+        self.assertFalse(
+            muse_batch._is_capturable_video_response(
+                200, "https://cdn.muse.ai/thumb.png", "image/png", "900000"
+            )
+        )
+        self.assertFalse(
+            muse_batch._is_capturable_video_response(
+                200, "blob:https://muse.ai/local-blob", "video/mp4", "900000"
+            )
+        )
 
     def test_visible_viewer_sources_accepts_sole_blob_video_in_scoped_dialog(self):
         selected = "Open animated video snowy-alley-vit-cha-meo-me-den-9x16-5s.mp4"

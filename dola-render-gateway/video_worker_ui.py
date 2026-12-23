@@ -22,7 +22,7 @@ from patchright.async_api import async_playwright
 from gap import find_gap_x
 
 import config
-from prompt_format import video_prompt, pro_video_prompt
+from prompt_format import video_prompt, pro_video_prompt, strip_generated_video_envelope
 from prompt_safety import rewrite_sensitive_prompt, safe_rewrite_summary
 from browser import (
     _page_has_google_login_button,
@@ -924,9 +924,10 @@ class ConversationIdTimeoutError(TimeoutError):
 # for existing profiles and accept the English/Chinese variants observed in
 # Chromium so a locale change cannot turn into a false submit timeout.
 VIDEO_ENTRY_SELECTORS = (
-    "text=動画を作成",
+    '[data-testid="skill_bar_button_17"]',
     "text=Create Videos",
     "text=Create Video",
+    "text=動画を作成",
     "text=创建视频",
     "text=生成视频",
     "text=视频生成",
@@ -2003,6 +2004,53 @@ async def _click_video_entry(page, timeout: int = 60000):
             if not clicked:
                 raise click_error
     return await _wait_for_prompt_editor(page, timeout=timeout)
+
+
+async def _is_video_composer_active(page) -> bool:
+    """Return True when Dola's native Create Videos composer is active."""
+    for selector in (
+        '[data-testid="skill_input_exit_button"][data-value="17"]',
+        '[data-input-engine-actionbar-control-key="video-model"]',
+    ):
+        try:
+            locator = page.locator(selector)
+            count = await locator.count()
+            for index in range(count):
+                if await locator.nth(index).is_visible():
+                    return True
+        except Exception:
+            continue
+    return False
+
+
+async def _enter_native_video_composer(page, timeout: int = 12000):
+    """Activate Dola's native Create Videos (skill 17) composer."""
+    if await _is_video_composer_active(page):
+        return await _wait_for_prompt_editor(page, timeout=min(timeout, 15000))
+    deadline = time.monotonic() + max(15.0, timeout / 1000)
+    last_editor = None
+    for attempt in range(3):
+        if await _is_video_composer_active(page):
+            return last_editor or await _wait_for_prompt_editor(page, timeout=min(timeout, 15000))
+        try:
+            last_editor = await _click_video_entry(page, timeout=min(timeout, 8000))
+        except TimeoutError as error:
+            if await _is_video_composer_active(page):
+                return last_editor or await _wait_for_prompt_editor(page, timeout=min(timeout, 15000))
+            raise PreSubmitSetupError(
+                "Dola trên profile này không hiển thị nút Create Videos (skill 17) — "
+                "có thể do IP/vùng proxy chưa bật tính năng tạo video"
+            ) from error
+        wait_until = min(deadline, time.monotonic() + 3.5)
+        while time.monotonic() < wait_until:
+            if await _is_video_composer_active(page):
+                return last_editor
+            await page.wait_for_timeout(150)
+        if attempt < 2 and time.monotonic() < deadline:
+            await page.wait_for_timeout(400)
+    raise PreSubmitSetupError(
+        "Dola chưa mở được composer Create Videos (skill 17)"
+    )
 
 
 async def _open_reference_attachment_menu(page):
@@ -3103,7 +3151,9 @@ def _prompt_text_with_wrapper(current, prompt: str, ratio: str | None = None) ->
     return prefix + prompt + suffix
 
 
-def _prompt_without_wrapper(value, ratio: str | None = None) -> str:
+def _prompt_without_wrapper(
+    value, ratio: str | None = None, duration: int | None = None
+) -> str:
     """Remove only the fixed wrapper used by some Dola request versions."""
     text = str(value or "")
     prefix_match = re.match(
@@ -3114,14 +3164,23 @@ def _prompt_without_wrapper(value, ratio: str | None = None) -> str:
     if not prefix_match:
         return text
     text = text[prefix_match.end():]
-    ratio_value = str(ratio or "").strip()
-    if ratio_value:
+    if duration is not None:
         text = re.sub(
-            rf"\s*[,，]\s*{re.escape(ratio_value)}\s*$",
+            rf"\s*[,，]\s*{int(duration)}\s*(?:s|sec(?:ond)?s?|秒(?:間)?)\s*$",
             "",
             text,
             flags=re.IGNORECASE,
         )
+    ratio_value = str(ratio or "").strip()
+    if ratio_value:
+        text = re.sub(
+            rf"\s*[,，]\s*(?:{re.escape(ratio_value)}|Auto)\s*$",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
+    else:
+        text = re.sub(r"\s*[,，]\s*Auto\s*$", "", text, flags=re.IGNORECASE)
     return text
 
 
@@ -3597,6 +3656,10 @@ async def _select_model(page, model_key: str) -> None:
                 if await candidate.is_visible():
                     trigger = candidate
                     trigger_text = " ".join((await candidate.inner_text()).split())
+                    hydrate_deadline = min(stable_deadline, time.monotonic() + 4.0)
+                    while not trigger_text and time.monotonic() < hydrate_deadline:
+                        await page.wait_for_timeout(150)
+                        trigger_text = " ".join((await candidate.inner_text()).split())
                     break
             except Exception:
                 continue
@@ -3700,6 +3763,218 @@ async def _select_model(page, model_key: str) -> None:
     if await _page_has_logged_out_marker(page):
         raise PreSubmitSessionExpiredError("Dola hiện Log In khi chọn model; cần Gmail relogin")
     raise RuntimeError(f"Không tìm thấy lựa chọn {model_key} trên Dola")
+
+
+_COMBINED_RATIO_DURATION_RE = re.compile(
+    r"^\s*(Auto|\d+\s*[:：]\s*\d+)\s*[·•・]\s*(\d+)\s*(?:s|sec(?:ond)?s?|秒(?:間)?)\s*$",
+    re.IGNORECASE,
+)
+
+
+async def _select_combined_ratio_and_duration(
+    page, ratio: str | None, duration: int | None
+) -> bool:
+    """Handle Dola's combined ratio+duration popover (e.g. ``Auto · 10s``)."""
+    wanted_ratio = str(ratio or "").strip()
+    wanted_duration = int(duration) if duration is not None else None
+
+    async def _find_combined_trigger():
+        controls = page.locator('[data-testid="chat_input"] button, [data-testid="chat_input"] [role="button"]')
+        try:
+            count = await controls.count()
+        except Exception:
+            return None, None
+        for index in range(count):
+            candidate = controls.nth(index)
+            try:
+                if not await candidate.is_visible():
+                    continue
+                text = " ".join((await candidate.inner_text()).split())
+                match = _COMBINED_RATIO_DURATION_RE.match(text)
+                if match:
+                    return candidate, match
+            except Exception:
+                continue
+        return None, None
+
+    trigger = None
+    current_match = None
+    hydrate_deadline = time.monotonic() + 6.0
+    while time.monotonic() < hydrate_deadline:
+        trigger, current_match = await _find_combined_trigger()
+        if trigger is not None:
+            break
+        await page.wait_for_timeout(150)
+    if trigger is None or current_match is None:
+        return False
+
+    current_ratio = re.sub(r"\s+", "", current_match.group(1)).replace("：", ":")
+    current_duration = int(current_match.group(2))
+    ratio_ok = not wanted_ratio or current_ratio.casefold() == wanted_ratio.casefold()
+    duration_ok = wanted_duration is None or current_duration == wanted_duration
+    if ratio_ok and duration_ok:
+        return True
+
+    try:
+        await trigger.click(timeout=10000)
+    except Exception:
+        await trigger.click(timeout=10000, force=True)
+
+    popper = None
+    popper_deadline = time.monotonic() + 5.0
+    while time.monotonic() < popper_deadline:
+        wrappers = page.locator("[data-radix-popper-content-wrapper]")
+        try:
+            wrapper_count = await wrappers.count()
+        except Exception:
+            wrapper_count = 0
+        for index in range(wrapper_count - 1, -1, -1):
+            candidate = wrappers.nth(index)
+            try:
+                if await candidate.is_visible():
+                    popper = candidate
+                    break
+            except Exception:
+                continue
+        if popper is not None:
+            break
+        await page.wait_for_timeout(100)
+    if popper is None:
+        return False
+
+    if wanted_ratio and not ratio_ok:
+        ratio_buttons = popper.locator("button, [role='button']")
+        ratio_clicked = False
+        try:
+            btn_count = await ratio_buttons.count()
+        except Exception:
+            btn_count = 0
+        for index in range(btn_count):
+            btn = ratio_buttons.nth(index)
+            try:
+                if not await btn.is_visible():
+                    continue
+                btn_text = re.sub(r"\s+", "", await btn.inner_text()).replace("：", ":")
+                if btn_text.casefold() == wanted_ratio.casefold():
+                    await btn.click(timeout=5000)
+                    await page.wait_for_timeout(250)
+                    ratio_clicked = True
+                    break
+            except Exception:
+                continue
+        if not ratio_clicked:
+            try:
+                await page.keyboard.press("Escape")
+            except Exception:
+                pass
+            raise PreSubmitSetupError(
+                f"Không tìm thấy tỷ lệ {wanted_ratio} trong menu Create Videos"
+            )
+
+    if wanted_duration is not None and not duration_ok:
+        slider = popper.locator('[role="slider"]').first
+        if not await slider.count() or not await slider.is_visible():
+            try:
+                await page.keyboard.press("Escape")
+            except Exception:
+                pass
+            raise PreSubmitSetupError(
+                "Không thấy thanh chọn thời lượng trong menu Create Videos"
+            )
+
+        async def _read_slider():
+            min_val = int(float(await slider.get_attribute("aria-valuemin") or 0))
+            max_val = int(float(await slider.get_attribute("aria-valuemax") or 6))
+            now_val = int(float(await slider.get_attribute("aria-valuenow") or 0))
+            try:
+                popper_text = await popper.inner_text()
+            except Exception:
+                popper_text = ""
+            dur_match = re.search(
+                r"(?:Duration|Thời lượng|时长|長さ|再生時間)\s*[\r\n:]+\s*(\d+)\s*(?:s|sec(?:ond)?s?|秒(?:間)?)",
+                popper_text,
+                re.IGNORECASE,
+            )
+            displayed_sec = int(dur_match.group(1)) if dur_match else None
+            return min_val, max_val, now_val, displayed_sec
+
+        min_val, max_val, now_val, displayed_sec = await _read_slider()
+        offset = (
+            displayed_sec - now_val
+            if displayed_sec is not None
+            else (4 if min_val == 0 and max_val == 6 else 0)
+        )
+        slider_target = wanted_duration - offset
+        if slider_target < min_val or slider_target > max_val:
+            try:
+                await page.keyboard.press("Escape")
+            except Exception:
+                pass
+            raise PreSubmitSetupError(
+                f"Dola Create Videos hiện chỉ hỗ trợ thời lượng {min_val + offset}s–{max_val + offset}s "
+                f"(yêu cầu {wanted_duration}s)"
+            )
+
+        def _slider_matched(now_v: int, disp_v: int | None) -> bool:
+            return now_v == slider_target and (disp_v is None or disp_v == wanted_duration)
+
+        await slider.focus()
+        max_steps = (max_val - min_val) + 4
+        for _ in range(max_steps):
+            if _slider_matched(now_val, displayed_sec):
+                break
+            delta = slider_target - now_val
+            if delta == 0:
+                break
+            key = "ArrowRight" if delta > 0 else "ArrowLeft"
+            await slider.press(key, timeout=5000)
+            await page.wait_for_timeout(120)
+            min_val, max_val, now_val, displayed_sec = await _read_slider()
+
+        if not _slider_matched(now_val, displayed_sec) and max_val > min_val:
+            box = await slider.bounding_box()
+            if box and box.get("width", 0) > 0 and box.get("height", 0) > 0:
+                fraction = max(0.0, min(1.0, (slider_target - min_val) / (max_val - min_val)))
+                await page.mouse.click(box["x"] + box["width"] * fraction, box["y"] + box["height"] / 2)
+                await page.wait_for_timeout(150)
+                min_val, max_val, now_val, displayed_sec = await _read_slider()
+                for _ in range(4):
+                    if _slider_matched(now_val, displayed_sec) or now_val == slider_target:
+                        break
+                    key = "ArrowRight" if slider_target > now_val else "ArrowLeft"
+                    await slider.press(key, timeout=5000)
+                    await page.wait_for_timeout(120)
+                    min_val, max_val, now_val, displayed_sec = await _read_slider()
+
+        if not _slider_matched(now_val, displayed_sec):
+            try:
+                await page.keyboard.press("Escape")
+            except Exception:
+                pass
+            raise PreSubmitSetupError(
+                f"Không đặt được thời lượng {wanted_duration}s trên slider Create Videos "
+                f"(hiện tại {displayed_sec if displayed_sec is not None else now_val + offset}s)"
+            )
+
+    try:
+        await page.keyboard.press("Escape")
+    except Exception:
+        pass
+    await page.wait_for_timeout(300)
+
+    _, updated_match = await _find_combined_trigger()
+    if updated_match is not None:
+        final_ratio = re.sub(r"\s+", "", updated_match.group(1)).replace("：", ":")
+        final_duration = int(updated_match.group(2))
+        if wanted_duration is not None and final_duration != wanted_duration:
+            raise PreSubmitSetupError(
+                f"Dola chưa cập nhật thời lượng sang {wanted_duration}s (hiện tại {final_duration}s)"
+            )
+        if wanted_ratio and final_ratio.casefold() != wanted_ratio.casefold():
+            raise PreSubmitSetupError(
+                f"Dola chưa cập nhật tỷ lệ sang {wanted_ratio} (hiện tại {final_ratio})"
+            )
+    return True
 
 
 async def _select_duration(page, duration: int) -> None:
@@ -3833,7 +4108,9 @@ async def _rewrite_generation_request(
                     "Không tìm thấy trường prompt trong payload /chat/completion; "
                     "đã chặn request để tránh gửi prompt thiếu"
                 )
-            payload_prompt = _prompt_without_wrapper(prompt_match["old"], expected_ratio)
+            payload_prompt = _prompt_without_wrapper(
+                prompt_match["old"], expected_ratio, expected_duration
+            )
             if _prompt_compare_key(payload_prompt) != _prompt_compare_key(expected_prompt):
                 raise PromptPayloadError(
                     "Prompt native không khớp nội dung đã nhập; đã chặn request "
@@ -4578,7 +4855,7 @@ async def _dispatch_seedance_image_request(
 
 
 async def _fill_prompt_with_seedance_extension(
-    page, prompt: str, task_label: str = ""
+    page, prompt: str, task_label: str = "", mode: str = "credit_video"
 ) -> str:
     """Let SeedancePro fill the exact, already-canonical prompt into Dola.
 
@@ -4602,7 +4879,7 @@ async def _fill_prompt_with_seedance_extension(
                 "requestId": request_id,
                 "prompt": value,
                 "autoSubmit": False,
-                "mode": "pro",
+                "mode": mode,
                 "attempt": attempt,
             },
             ensure_ascii=False,
@@ -4857,7 +5134,7 @@ async def _reset_video_composer(page, chat_mode: str = "Fast") -> None:
                     f"(path={path}): {str(entry_error).splitlines()[0][:180]}"
                 ) from initial_error
     await _open_fresh_chat(page, previous_id="", timeout_ms=15000, force=True)
-    await _select_chat_mode(page, chat_mode)
+    await _enter_native_video_composer(page, timeout=20000)
 
 
 def _clear_result_attachment_count(result: dict) -> int | None:
@@ -6464,7 +6741,7 @@ async def _save_debug_screenshot(page, path: str, task_id: str | None = None) ->
 
 async def generate_video(account: str, prompt: str, ratio: str = None,
                          duration: int = None, timeout: int = None,
-                         model: str = "seedance_v2.5", use_extension: bool = True,
+                         model: str = "seedance_v2.0", use_extension: bool = True,
                          on_conversation_id=None, on_profile_bound=None,
                          before_submission=None,
                          on_poll=None, on_balance=None,
@@ -6489,9 +6766,10 @@ async def generate_video(account: str, prompt: str, ratio: str = None,
             flush=True,
         )
         original_prompt = safe_prompt.text
-    duration = 15 if duration is None else int(duration)
+    duration = 5 if duration is None else int(duration)
     ratio = ratio or "16:9"
-    prompt = pro_video_prompt(original_prompt, ratio, duration, config.MAX_PROMPT_CHARS)
+    clean_original = strip_generated_video_envelope(original_prompt) or original_prompt
+    prompt = video_prompt(clean_original, config.MAX_PROMPT_CHARS)
     if prompt != original_prompt.strip():
         print(f"[{account}] Prompt formatting normalized: "
               f"{len(original_prompt)} -> {len(prompt)} chars", flush=True)
@@ -6689,17 +6967,6 @@ async def generate_video(account: str, prompt: str, ratio: str = None,
                         "video entry; Gmail relogin required"
                     ) from exc
                 raise
-            if model_key == "seedance_v2.5":
-                try:
-                    await _set_default_chat_mode_fast(page, account)
-                except Exception as default_mode_error:
-                    # The selected mode below is verified on this composer,
-                    # so a Settings UI change must not prevent a valid render.
-                    print(
-                        f"[{account}] Could not set Dola's new-chat default to Fast; "
-                        f"will enforce Fast on this composer: {str(default_mode_error)[:180]}",
-                        flush=True,
-                    )
             ms_token, fp = cookie_value(cookies, "msToken"), cookie_value(cookies, "s_v_web_id")
             await _preflight_balance(
                 page,
@@ -6732,9 +6999,11 @@ async def generate_video(account: str, prompt: str, ratio: str = None,
                 )
                 await check_session("after_new_chat")
 
-            # ---- UI Submission ----
-            await _select_chat_mode(page, chat_mode, account)
-            await check_session(f"after_{chat_mode.lower()}_selection")
+            # ---- UI Submission (Native Create Videos skill 17) ----
+            await _enter_native_video_composer(page, timeout=12000)
+            if on_timing:
+                on_timing("current_stage", "after_video_entry")
+            await check_session("after_video_entry")
             if reference_image_paths:
                 if on_timing:
                     on_timing("current_stage", "uploading_references")
@@ -6776,10 +7045,10 @@ async def generate_video(account: str, prompt: str, ratio: str = None,
                 await _open_fresh_chat(page, previous_id=stale_id)
                 await check_session("after_upload_chat_reset")
                 try:
-                    await _select_chat_mode(page, chat_mode, account)
+                    await _enter_native_video_composer(page, timeout=30000)
                 except PreSubmitSetupError as error:
                     raise PreSubmitAttachmentSetupError(
-                        f"Không khôi phục được {chat_mode} trong chat mới sau upload: {error}"
+                        f"Không khôi phục được Create Videos trong chat mới sau upload: {error}"
                     ) from error
                 if reference_image_paths:
                     await attach_reference_images(
@@ -6789,27 +7058,16 @@ async def generate_video(account: str, prompt: str, ratio: str = None,
                         on_profile_bound=notify_profile_bound,
                         chat_mode=chat_mode,
                     )
-            # Image hydration can restore the other mode after selection. If
-            # resolving the requested mode needs a /chat reload, the old draft may
-            # disappear, so replay the requested images on the same profile.
-            # Text-only jobs already selected the mode before composer cleanup.
-            if reference_image_paths:
-                try:
-                    chat_reopened_for_mode = await _select_chat_mode(
-                        page, chat_mode, account
-                    )
-                except PreSubmitSetupError as error:
-                    raise PreSubmitAttachmentSetupError(
-                        f"Không xác nhận được {chat_mode} sau khi gắn ảnh tham chiếu: {error}"
-                    ) from error
-                if chat_reopened_for_mode:
-                    await attach_reference_images(
-                        page,
-                        reference_image_paths,
-                        task_id=task_id,
-                        on_profile_bound=notify_profile_bound,
-                        chat_mode=chat_mode,
-                    )
+            if on_timing:
+                on_timing("current_stage", "selecting_model")
+            await _select_model(page, model_key)
+            if on_timing:
+                on_timing("current_stage", "selecting_duration")
+            if not await _select_combined_ratio_and_duration(page, ratio, duration):
+                if on_timing:
+                    on_timing("current_stage", "selecting_ratio")
+                await _select_ratio(page, ratio)
+                await _select_duration(page, duration)
             if await _page_has_logged_out_marker(page):
                 try:
                     cookies_before_submit = await context.cookies("https://www.dola.com")
@@ -6918,12 +7176,13 @@ async def generate_video(account: str, prompt: str, ratio: str = None,
                     result = await _rewrite_generation_request(
                         route,
                         model_key,
-                        duration or 10,
+                        duration or 5,
                         expected_prompt=prompt,
                         expected_ratio=ratio,
                         expected_reference_count=len(reference_image_paths or []),
                         expected_references_verified=bool(reference_image_paths),
-                        pro_chat=True,
+                        force_video_payload=True,
+                        pro_chat=False,
                     )
                 except PromptPayloadError as error:
                     generation_route_errors.append(str(error))
@@ -6949,7 +7208,7 @@ async def generate_video(account: str, prompt: str, ratio: str = None,
                 if result.get("generation"):
                     print(
                         f"[{account}] submission payload model={model_key} "
-                        f"duration={int(duration or 10)}s "
+                        f"duration={int(duration or 5)}s "
                         f"rewritten={result.get('payload_changed', False)} "
                         f"references={result.get('reference_count')}",
                         flush=True,
@@ -6959,7 +7218,7 @@ async def generate_video(account: str, prompt: str, ratio: str = None,
                     # well as the raw request event below.
                     submission_requests.append({
                         "url": route.request.url,
-                        "config": {"model": model_key, "duration": int(duration or 10)},
+                        "config": {"model": model_key, "duration": int(duration or 5)},
                         "prompt_verified": result.get("prompt_verified") is True,
                         "prompt_replaced": result.get("prompt_replaced") is True,
                         "prompt_path": result.get("prompt_path"),
@@ -7075,7 +7334,7 @@ async def generate_video(account: str, prompt: str, ratio: str = None,
                         )
                 # The rewritten request is the authoritative signal that Dola
                 # received the full prompt and the requested duration/model.
-                expected_duration = int(duration or 10)
+                expected_duration = int(duration or 5)
                 expected_prompt_digest = _prompt_digest(prompt)
                 deadline = time.monotonic() + config.SUBMISSION_ACK_TIMEOUT_SEC
                 send_retry_count = 0
@@ -7349,7 +7608,7 @@ async def _main():
     prompt = sys.argv[2] if len(sys.argv) > 2 else "An orange cat napping on a sunny windowsill"
     ratio = sys.argv[3] if len(sys.argv) > 3 else None
     duration = int(sys.argv[4]) if len(sys.argv) > 4 else None
-    model = sys.argv[5] if len(sys.argv) > 5 else "seedance_v2.5"
+    model = sys.argv[5] if len(sys.argv) > 5 else "seedance_v2.0"
     result = await generate_video(account, prompt, ratio, duration, model=model)
     print(json.dumps(result, ensure_ascii=False, indent=2))
 

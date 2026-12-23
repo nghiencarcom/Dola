@@ -102,6 +102,16 @@ class FlowPollRecoveryStoreTests(unittest.TestCase):
         )
         self.assertTrue(FlowBatchStore.can_resume_poll_only(self.store.get("vid-legacy-1080p")))
 
+        # 10-minute Flow video poll timeout is eligible even with queued submission_state.
+        self._create_job("vid-timeout-10m", project_id="proj-10m")
+        self.store.update(
+            "vid-timeout-10m",
+            status="failed",
+            submission_state="queued",
+            error="Chưa xác định được video mới có thể tải trong Flow sau 10 phút. Mở dự án Flow để kiểm tra trước khi gửi lại.",
+        )
+        self.assertTrue(FlowBatchStore.can_resume_poll_only(self.store.get("vid-timeout-10m")))
+
         # Explicit provider refusal or pre-submit reference error is NOT pollable.
         self._create_job("vid-refused", project_id="proj-refused")
         self.store.update(
@@ -199,7 +209,12 @@ class FlowPollOnlyWorkerAndApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(before_sources, {"https://flow/old-vid.mp4"})
         self.assertEqual(ref_sources, set())
         self.assertEqual(before_cards, {("id:card-1", 0)})
-        self.assertEqual(len(failure_counts), len(server._FLOW_VIDEO_GENERATION_FAILURE_PATTERNS))
+        self.assertEqual(
+            len(failure_counts),
+            len(server._FLOW_VIDEO_GENERATION_FAILURE_PATTERNS)
+            + len(server._FLOW_GENERATION_BLOCKED_PATTERNS)
+            + len(server._FLOW_RATE_LIMITED_PATTERNS),
+        )
         page.goto.assert_awaited_once_with(
             "https://flow.google.com/project/proj-abc",
             wait_until="domcontentloaded",

@@ -7,7 +7,7 @@ export const dynamic = "force-dynamic";
 
 export const metadata = {
   title: "Dola Studio · Tạo video",
-  description: "Tạo video Seedance qua profile Dola hoặc Omni 1.2 Flash qua profile Google Flow.",
+  description: "Tạo ảnh và video với Muse và Google Flow.",
   applicationName: "Dola Studio",
   icons: {
     icon: "/icon.svg"

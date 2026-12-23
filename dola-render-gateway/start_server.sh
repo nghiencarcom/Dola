@@ -16,5 +16,5 @@ LOG_FILE=${DOLA_LOG_FILE:-"$SCRIPT_DIR/dola-gateway.log"}
 # detached so dev/production can share it. When the last launcher exits, it
 # sends SIGUSR1: the Gateway rejects new jobs, drains accepted work, then exits.
 exec "$SCRIPT_DIR/.venv/bin/python" -c \
-  'import config, uvicorn; uvicorn.run("server:app", host=config.HOST, port=config.PORT)' \
+  'import config, uvicorn; uvicorn.run("server:app", host=config.HOST, port=config.PORT, backlog=2048, limit_concurrency=512, timeout_keep_alive=15)' \
   >> "$LOG_FILE" 2>&1

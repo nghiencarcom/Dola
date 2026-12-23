@@ -3,6 +3,7 @@ import asyncio
 import json
 import re
 import time
+import weakref
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -12,6 +13,16 @@ LAUNCH_ARGS = [
     "--disable-blink-features=AutomationControlled",
     "--no-first-run",
     "--no-default-browser-check",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-sync",
+    "--disable-default-apps",
+    "--metrics-recording-only",
+    "--no-pings",
+    "--mute-audio",
+    "--disk-cache-size=33554432",
+    "--media-cache-size=33554432",
+    "--renderer-process-limit=2",
 ]
 
 # Dola can expose either the page-level Login button or an already-mounted
@@ -63,6 +74,18 @@ DOLA_GOOGLE_LOGIN_SELECTORS += (
     "[role='button']:has-text('Gmail')",
     "a:has-text('Gmail')",
 )
+
+
+_BROWSER_LAUNCH_SEMAPHORES: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
+
+
+def _browser_launch_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _BROWSER_LAUNCH_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(config.BROWSER_LAUNCH_CONCURRENCY)
+        _BROWSER_LAUNCH_SEMAPHORES[loop] = sem
+    return sem
 
 
 def extension_launch_args() -> list[str]:
@@ -155,7 +178,10 @@ async def launch_account_context(p, account: str, headless: bool = None,
                 if key in {"server", "username", "password"} and value
             }
         )
-    context = await p.chromium.launch_persistent_context(str(profile_path), **kwargs)
+    async with _browser_launch_semaphore():
+        context = await p.chromium.launch_persistent_context(str(profile_path), **kwargs)
+        if config.BROWSER_LAUNCH_STAGGER_SEC > 0:
+            await asyncio.sleep(config.BROWSER_LAUNCH_STAGGER_SEC)
     if should_minimize_window and not launch_headless:
         # Minimize immediately after launch so macOS does not leave a
         # restored persistent profile visible while initial_url loads.

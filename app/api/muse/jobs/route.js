@@ -2,8 +2,6 @@ import { NextResponse } from "next/server";
 import { gatewayAdminHeaders, gatewayEndpoint } from "@/lib/config";
 import { getAdminOwnerLabels } from "@/lib/owner-directory";
 import { resolveTaskAccess, taskAccessErrorResponse } from "@/lib/task-access";
-import { settlePendingImageCredits } from "@/lib/image-credit-settlement";
-import { settlePendingMuseVideoCredits } from "@/lib/seedance-video-credit-settlement";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -14,20 +12,26 @@ export async function GET(request) {
   const requestUrl = new URL(request.url);
   const params = new URLSearchParams();
   if (requestUrl.searchParams.get("limit")) params.set("limit", requestUrl.searchParams.get("limit"));
+  if (requestUrl.searchParams.get("offset")) params.set("offset", requestUrl.searchParams.get("offset"));
   if (requestUrl.searchParams.get("batch_id")) params.set("batch_id", requestUrl.searchParams.get("batch_id"));
   if (!access.isAdmin) params.set("owner_id", access.ownerId);
   else if (requestUrl.searchParams.get("owner_id")) params.set("owner_id", requestUrl.searchParams.get("owner_id"));
   if (["image", "video"].includes(requestUrl.searchParams.get("media_type"))) {
     params.set("media_type", requestUrl.searchParams.get("media_type"));
   }
+  const requestedStatus = String(requestUrl.searchParams.get("status") || "").trim().toLowerCase();
+  if (["all", "processing", "completed", "cancelled", "failed", "queued", "submitting", "active"].includes(requestedStatus) && requestedStatus !== "all") {
+    params.set("status", requestedStatus);
+  }
+  const dateFrom = String(requestUrl.searchParams.get("date_from") || "").trim();
+  const dateTo = String(requestUrl.searchParams.get("date_to") || "").trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(dateFrom)) params.set("date_from", dateFrom);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(dateTo)) params.set("date_to", dateTo);
+  const compact = requestUrl.searchParams.get("compact") === "1"
+    || requestUrl.searchParams.get("compact") === "true";
+  if (compact) params.set("compact", "true");
   const includeOwners = access.isAdmin && (requestUrl.searchParams.get("include_owners") === "1"
     || requestUrl.searchParams.get("include_owners") === "true");
-  const imageCreditsSettled = params.get("media_type") === "image"
-    ? await settlePendingImageCredits(request, access)
-    : 0;
-  const seedanceCreditsSettled = params.get("media_type") === "video"
-    ? await settlePendingMuseVideoCredits(request, access)
-    : 0;
   if (includeOwners) params.set("include_owners", "true");
   try {
     const [response, ownerLabels] = await Promise.all([
@@ -79,20 +83,13 @@ export async function GET(request) {
     const jobs = (Array.isArray(payload.jobs) ? payload.jobs : []).filter((job) => access.isAdmin || job.owner_id === access.ownerId);
     return NextResponse.json({
       ...payload,
-      image_credits_settled: imageCreditsSettled,
-      seedance_credits_settled: seedanceCreditsSettled,
       owners,
       jobs: jobs.map((job) => {
         const ownerId = String(job?.owner_id || "").trim().toLowerCase();
-        const safeJob = job?.billing ? {
-          ...job,
-          [job.media_type === "video" ? "seedance_credit" : "image_credit"]: {
-            status: job.billing.status || "reserved",
-            units: Math.max(1, Number(job.billing.quantity) || 1),
-            chargeable: job.billing.chargeable !== false,
-          },
-        } : { ...job };
+        const safeJob = { ...job };
         delete safeJob.billing;
+        delete safeJob.image_credit;
+        delete safeJob.seedance_credit;
         if (!access.isAdmin) {
           delete safeJob.owner_id;
           delete safeJob.owner_email;

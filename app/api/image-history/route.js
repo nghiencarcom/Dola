@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
 import { gatewayAdminHeaders, gatewayEndpoint, maivideoEndpoint, maivideoHeaders } from "@/lib/config";
 import { resolveTaskAccess, taskAccessErrorResponse, taskOwnerHeaders, taskOwnerIdsForUser } from "@/lib/task-access";
-import { settlePendingImageCredits } from "@/lib/image-credit-settlement";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -68,13 +67,24 @@ export async function GET(request) {
   if (access.isAdmin && ownerFilter !== "all" && ownerFilter !== "unassigned" && !/^[a-f0-9]{64}$/.test(ownerFilter)) {
     return NextResponse.json({ error: "Người dùng không hợp lệ" }, { status: 400 });
   }
+  const provider = String(query.get("provider") || "all").trim().toLowerCase();
+  const status = String(query.get("status") || "all").trim().toLowerCase();
+  const search = String(query.get("search") || "").trim().slice(0, 200);
+  if (!["all", "muse", "flow"].includes(provider)) {
+    return NextResponse.json({ error: "Nguồn lọc ảnh không hợp lệ" }, { status: 400 });
+  }
+  if (!["all", "active", "completed", "failed", "cancelled"].includes(status)) {
+    return NextResponse.json({ error: "Trạng thái lọc ảnh không hợp lệ" }, { status: 400 });
+  }
   const gatewayParams = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  if (provider !== "all") gatewayParams.set("provider", provider);
+  if (status !== "all") gatewayParams.set("status", status);
+  if (search) gatewayParams.set("search", search);
   if (access.isAdmin) {
     gatewayParams.set("admin_scope", "true");
     if (ownerFilter !== "all") gatewayParams.set("owner_filter", ownerFilter);
   }
   try {
-    const imageCreditsSettled = await settlePendingImageCredits(request, access);
     const response = await fetch(gatewayEndpoint(`/api/admin/images/history?${gatewayParams}`), {
       cache: "no-store",
       headers: { ...taskOwnerHeaders(access.ownerId, request), ...gatewayAdminHeaders(request) },
@@ -108,10 +118,9 @@ export async function GET(request) {
         ...payload,
         items,
         limit,
-        image_credits_settled: imageCreditsSettled,
       }, access, request), { headers: { "Cache-Control": "no-store" } });
     }
-    return NextResponse.json({ ...payload, image_credits_settled: imageCreditsSettled }, { headers: { "Cache-Control": "no-store" } });
+    return NextResponse.json(payload, { headers: { "Cache-Control": "no-store" } });
   } catch {
     return NextResponse.json({ error: "Không kết nối được Dola Gateway để tải lịch sử ảnh." }, { status: 503 });
   }

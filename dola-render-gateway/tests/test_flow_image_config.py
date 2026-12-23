@@ -256,6 +256,119 @@ class FlowImageConfigTests(unittest.IsolatedAsyncioTestCase):
         model_mock.assert_awaited_once_with(page, "Nano Banana 2 Lite")
         menu_mock.assert_awaited_once_with(page, "16:9", ratio=True)
 
+    async def test_select_image_model_strips_leading_emoji_and_uses_aria_picker(self):
+        aria_picker = _FakeControl(text="🍌 Nano Banana 3 arrow_drop_down")
+        page = MagicMock()
+        page.wait_for_timeout = AsyncMock()
+
+        def locator(selector):
+            if "Chọn nhóm mô hình" in selector:
+                return _FakeLocatorList([aria_picker])
+            return _EmptyLocator()
+
+        page.locator = MagicMock(side_effect=locator)
+
+        ok = await server._flow_select_image_model(page, "Nano Banana 3")
+        self.assertTrue(ok)
+        self.assertEqual(aria_picker.clicks, 0)
+
+    def test_flow_allowed_models_replaces_pro_with_banana_3(self):
+        self.assertIn("flow-nano-banana-3", server.FLOW_ALLOWED_MODELS)
+        self.assertEqual(server.FLOW_ALLOWED_MODELS["flow-nano-banana-3"], "Nano Banana 3")
+        self.assertNotIn("flow-nano-banana-pro", server.FLOW_ALLOWED_MODELS)
+
+    async def test_select_image_model_matches_english_select_model_family_aria_picker(self):
+        aria_picker = _FakeControl(text="🍌 Nano Banana 3 arrow_drop_down")
+        page = MagicMock()
+        page.wait_for_timeout = AsyncMock()
+
+        def locator(selector):
+            if "Select model family" in selector:
+                return _FakeLocatorList([aria_picker])
+            return _EmptyLocator()
+
+        page.locator = MagicMock(side_effect=locator)
+        ok = await server._flow_select_image_model(page, "Nano Banana 3")
+        self.assertTrue(ok)
+        self.assertEqual(aria_picker.clicks, 0)
+
+    async def test_select_settings_category_accepts_direct_command_mode_without_toggles(self):
+        settings_btn = _FakeControl(text="🍌 Nano Banana 3\ncrop_16_9\nx1")
+        prompt_box = _FakeControl(text="Mô tả hình ảnh Hình ảnh 🍌 Nano Banana 3 crop_16_9 x1")
+        page = MagicMock()
+        page.wait_for_timeout = AsyncMock()
+
+        def locator(selector):
+            if selector == "flow-prompt-box-settings mat-button-toggle":
+                return _FakeLocatorList([])
+            if selector == "flow-base-prompt-box":
+                return _FakeLocatorList([prompt_box])
+            return _EmptyLocator()
+
+        page.locator = MagicMock(side_effect=locator)
+        with patch.object(
+            server,
+            "_flow_find_settings_button",
+            AsyncMock(return_value=(settings_btn, "🍌 Nano Banana 3 crop_16_9 x1")),
+        ):
+            self.assertTrue(await server._flow_select_settings_category(page, "image"))
+            self.assertFalse(await server._flow_select_settings_category(page, "video"))
+
+    async def test_activate_direct_command_types_slash_command_and_selects_option(self):
+        state = {"activated": False}
+
+        class _DynamicSettingsBtn(_FakeControl):
+            async def is_visible(self):
+                return state["activated"]
+
+            async def inner_text(self, **kwargs):
+                return "🍌 Nano Banana 3\ncrop_16_9\nx1" if state["activated"] else ""
+
+        class _DynamicPromptBox(_FakeControl):
+            async def inner_text(self, **kwargs):
+                return "Mô tả hình ảnh Hình ảnh 🍌 Nano Banana 3" if state["activated"] else "Tạo quảng cáo"
+
+        class _Textbox(_FakeControl):
+            async def inner_text(self, **kwargs):
+                return ""
+
+            async def fill(self, value):
+                pass
+
+        def on_opt_click(_clicks):
+            state["activated"] = True
+
+        settings_btn = _DynamicSettingsBtn()
+        prompt_box = _DynamicPromptBox()
+        textbox = _Textbox()
+        slash_opt = _FakeControl(text="image\n/image\nTạo hình ảnh trực tiếp", on_click=on_opt_click)
+
+        page = MagicMock()
+        page.wait_for_timeout = AsyncMock()
+        page.keyboard = MagicMock()
+        page.keyboard.type = AsyncMock()
+        page.keyboard.press = AsyncMock()
+
+        def locator(selector):
+            if selector == "flow-base-prompt-box button.settings-trigger-button":
+                return _FakeLocatorList([settings_btn])
+            if selector == "flow-base-prompt-box":
+                return _FakeLocatorList([prompt_box])
+            if "direct-command-chip-remove" in selector:
+                return _EmptyLocator()
+            if "[role='textbox']" in selector:
+                return _FakeLocatorList([textbox])
+            if selector == ".cdk-overlay-pane [role='option']":
+                return _FakeLocatorList([slash_opt])
+            return _EmptyLocator()
+
+        page.locator = MagicMock(side_effect=locator)
+
+        ok = await server._flow_activate_direct_command(page, "image", account_name="test-acc")
+        self.assertTrue(ok)
+        page.keyboard.type.assert_awaited_once_with("/image", delay=40)
+        self.assertEqual(slash_opt.clicks, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -45,11 +45,14 @@ _INLINE_REFERENCE_GC_INTERVAL_SEC = 30 * 60
 _INLINE_REFERENCE_GC_GRACE_SEC = 60 * 60
 _last_inline_reference_gc = 0.0
 _inline_reference_gc_lock = asyncio.Lock()
-MUSE_REFERENCE_UPLOAD_MAX_BYTES = 1_500_000
-MUSE_REFERENCE_UPLOAD_MAX_EDGE = 1920
-FLOW_REFERENCE_UPLOAD_MAX_BYTES = 350_000
-FLOW_REFERENCE_UPLOAD_MAX_EDGE = 1280
-FLOW_REFERENCE_RECOMPRESS_MIN_BYTES = 80_000
+REFERENCE_MIN_SHORT_EDGE_PX = 300
+REFERENCE_MAX_EDGE_PX = 6000
+MUSE_REFERENCE_UPLOAD_MAX_BYTES = 500_000
+MUSE_REFERENCE_UPLOAD_MAX_EDGE = 1536
+MUSE_REFERENCE_MULTI_MAX_EDGE = 1280
+MUSE_REFERENCE_BATCH_MAX_BYTES = 4_500_000
+MUSE_REFERENCE_RECOMPRESS_MIN_BYTES = 120_000
+FLOW_REFERENCE_UPLOAD_MAX_BYTES = 2_000_000
 
 
 def _global_reference_download_semaphore() -> asyncio.Semaphore:
@@ -96,93 +99,254 @@ class ReferenceImageSizeError(ValueError):
     """A reference image is larger than the Gateway's configured limit."""
 
 
+def _resolve_effective_max_edge(
+    width: int,
+    height: int,
+    requested_max_edge: int,
+    *,
+    hard_max_edge: int | None = None,
+) -> int:
+    """Keep the short edge >= 300px whenever the source meets the 300px floor."""
+    src_long = max(1, max(width, height))
+    src_short = max(1, min(width, height))
+    bounded_request = max(1, min(int(requested_max_edge), REFERENCE_MAX_EDGE_PX))
+    if width >= REFERENCE_MIN_SHORT_EDGE_PX and height >= REFERENCE_MIN_SHORT_EDGE_PX:
+        min_allowed_max_edge = math.ceil((src_long / src_short) * REFERENCE_MIN_SHORT_EDGE_PX)
+        effective = min(src_long, REFERENCE_MAX_EDGE_PX, max(bounded_request, min_allowed_max_edge))
+    else:
+        effective = min(src_long, bounded_request)
+    if hard_max_edge is not None:
+        effective = min(effective, max(1, int(hard_max_edge)))
+    return max(1, effective)
+
+
+def _image_needs_exif_transpose(image: Image.Image) -> bool:
+    try:
+        orientation = image.getexif().get(0x0112)
+    except Exception:
+        return False
+    return isinstance(orientation, int) and orientation != 1
+
+
+def _prepare_rgb_image(image: Image.Image) -> Image.Image:
+    transposed = ImageOps.exif_transpose(image)
+    has_alpha = (
+        transposed.mode in {"RGBA", "LA"}
+        or "transparency" in transposed.info
+    )
+    if has_alpha:
+        rgba = transposed.convert("RGBA")
+        background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        return Image.alpha_composite(background, rgba).convert("RGB")
+    return transposed.convert("RGB")
+
+
+REFERENCE_QUALITY = 84
+FLOW_PNG_JPEG_QUALITY = 98
+MUSE_JPEG_QUALITY = 98
+
+
+def _encode_reference_candidate(
+    rgb_image: Image.Image,
+    *,
+    edge: int,
+    allow_webp: bool = False,
+    jpeg_quality: int = REFERENCE_QUALITY,
+) -> tuple[bytes, str]:
+    resample = getattr(Image, "Resampling", Image).LANCZOS
+    resized = rgb_image.copy()
+    resized.thumbnail((max(1, int(edge)), max(1, int(edge))), resample=resample)
+    buffer = BytesIO()
+    resized.save(
+        buffer,
+        format="JPEG",
+        quality=jpeg_quality,
+        optimize=True,
+        progressive=True,
+    )
+    best_bytes = buffer.getvalue()
+    best_ext = ".jpg"
+
+    if allow_webp:
+        webp_buffer = BytesIO()
+        resized.save(
+            webp_buffer,
+            format="WEBP",
+            quality=REFERENCE_QUALITY,
+            method=4,
+        )
+        webp_bytes = webp_buffer.getvalue()
+        if not best_bytes or len(webp_bytes) < len(best_bytes):
+            best_bytes = webp_bytes
+            best_ext = ".webp"
+    return best_bytes, best_ext
+
+
 def optimize_muse_reference_images(
     paths: list[str],
     *,
-    max_bytes: int = MUSE_REFERENCE_UPLOAD_MAX_BYTES,
-    max_edge: int = MUSE_REFERENCE_UPLOAD_MAX_EDGE,
+    max_bytes: int | None = None,
+    max_edge: int | None = None,
+    max_total_bytes: int | None = None,
 ) -> tuple[Path | None, list[str]]:
-    """Make oversized Muse references smaller while leaving source files intact.
+    """Compress Muse references within single-image and batch limits.
 
-    Muse uploads use temporary JPEG copies capped near 1.5 MB and 1920 px on
-    the longest edge. References already within both bounds pass through as-is.
+    Source files are left intact. Already-compact JPEG images within edge
+    and byte budgets pass through as-is without re-encoding.
     """
     source_paths = [Path(path) for path in paths if str(path or "").strip()]
     if not source_paths:
         return None, []
 
-    needs_optimization = []
-    for path in source_paths:
-        try:
-            with Image.open(path) as image:
-                transposed = ImageOps.exif_transpose(image)
-                width, height = transposed.size
-            needs_optimization.append(
-                path.stat().st_size > max_bytes or max(width, height) > max_edge
-            )
-        except Exception as exc:
-            raise ValueError(f"Cannot prepare Muse reference image {path.name}: {exc}") from exc
+    per_image_cap = (
+        MUSE_REFERENCE_UPLOAD_MAX_BYTES if max_bytes is None else max(1, int(max_bytes))
+    )
+    initial_max_edge = (
+        (
+            MUSE_REFERENCE_MULTI_MAX_EDGE
+            if len(source_paths) >= 4
+            else MUSE_REFERENCE_UPLOAD_MAX_EDGE
+        )
+        if max_edge is None
+        else max(1, int(max_edge))
+    )
+    batch_cap = (
+        (
+            MUSE_REFERENCE_BATCH_MAX_BYTES
+            if max_bytes is None
+            else max(MUSE_REFERENCE_BATCH_MAX_BYTES, per_image_cap * len(source_paths))
+        )
+        if max_total_bytes is None
+        else max(1, int(max_total_bytes))
+    )
 
-    if not any(needs_optimization):
+    records: list[dict] = []
+    for source_path in source_paths:
+        try:
+            source_size = source_path.stat().st_size
+            with Image.open(source_path) as opened:
+                source_format = str(opened.format or "").upper()
+                needs_transpose = _image_needs_exif_transpose(opened)
+                transposed = ImageOps.exif_transpose(opened)
+                width, height = transposed.size
+        except Exception as exc:
+            raise ValueError(f"Cannot prepare Muse reference image {source_path.name}: {exc}") from exc
+
+        effective_initial_edge = _resolve_effective_max_edge(
+            width,
+            height,
+            initial_max_edge,
+            hard_max_edge=max_edge,
+        )
+        must_compress = (
+            source_size > per_image_cap
+            or max(width, height) > effective_initial_edge
+            or source_format != "JPEG" or source_path.suffix.lower() not in {".jpg", ".jpeg"}
+            or needs_transpose
+        )
+        records.append({
+            "source_path": source_path,
+            "source_size": source_size,
+            "width": width,
+            "height": height,
+            "effective_initial_edge": effective_initial_edge,
+            "must_compress": must_compress,
+            "rgb_image": None,
+            "out_bytes": None,
+            "out_ext": ".jpg",
+            "current_size": source_size,
+        })
+
+    if not any(item["must_compress"] for item in records) and (
+        sum(item["source_size"] for item in records) <= batch_cap
+    ):
+        return None, [str(path) for path in source_paths]
+
+    def load_rgb(item: dict) -> Image.Image:
+        if item["rgb_image"] is None:
+            with Image.open(item["source_path"]) as opened:
+                item["rgb_image"] = _prepare_rgb_image(opened)
+        return item["rgb_image"]
+
+    base_edges = (1536, 1280, 1024, 896)
+
+    for item in records:
+        if not item["must_compress"]:
+            continue
+        rgb_image = load_rgb(item)
+        effective_edge = item["effective_initial_edge"]
+        edges = [effective_edge] + [edge for edge in base_edges if edge < effective_edge]
+
+        best_bytes = b""
+        best_ext = ".jpg"
+        for edge in edges:
+            candidate_bytes, candidate_ext = _encode_reference_candidate(
+                rgb_image,
+                edge=edge,
+                jpeg_quality=MUSE_JPEG_QUALITY,
+            )
+            if not best_bytes or len(candidate_bytes) < len(best_bytes):
+                best_bytes = candidate_bytes
+                best_ext = candidate_ext
+            if len(best_bytes) <= per_image_cap:
+                break
+
+        if len(best_bytes) > per_image_cap:
+            edge = min(effective_edge, 896)
+            while True:
+                if edge > 448:
+                    edge = max(448, int(edge * 0.85))
+                candidate_bytes, candidate_ext = _encode_reference_candidate(
+                    rgb_image,
+                    edge=edge,
+                    jpeg_quality=MUSE_JPEG_QUALITY,
+                )
+                if len(candidate_bytes) < len(best_bytes):
+                    best_bytes = candidate_bytes
+                    best_ext = candidate_ext
+                if len(best_bytes) <= per_image_cap or edge <= 448:
+                    break
+
+        item["out_bytes"] = best_bytes
+        item["out_ext"] = best_ext
+        item["current_size"] = len(best_bytes)
+
+    total_size = sum(item["current_size"] for item in records)
+    if total_size > batch_cap:
+        for batch_edge in (1280, 1024, 896, 768, 640, 512, 448, 384, 320, 288):
+            if total_size <= batch_cap:
+                break
+            for item in records:
+                if total_size <= batch_cap:
+                    break
+                rgb_image = load_rgb(item)
+                candidate_bytes, candidate_ext = _encode_reference_candidate(
+                    rgb_image,
+                    edge=min(item["effective_initial_edge"], batch_edge),
+                    jpeg_quality=MUSE_JPEG_QUALITY,
+                )
+                if len(candidate_bytes) < item["current_size"]:
+                    item["out_bytes"] = candidate_bytes
+                    item["out_ext"] = candidate_ext
+                    item["current_size"] = len(candidate_bytes)
+                    total_size = sum(entry["current_size"] for entry in records)
+
+    if not any(item["out_bytes"] is not None for item in records):
         return None, [str(path) for path in source_paths]
 
     upload_root = Path(tempfile.mkdtemp(prefix="dola_muse_refs_"))
     upload_paths: list[str] = []
     try:
-        for index, (source_path, optimize) in enumerate(
-            zip(source_paths, needs_optimization), start=1
-        ):
-            if not optimize:
+        for index, item in enumerate(records, start=1):
+            source_path = item["source_path"]
+            if item["out_bytes"] is None:
                 upload_paths.append(str(source_path))
                 continue
-
-            with Image.open(source_path) as opened:
-                image = ImageOps.exif_transpose(opened)
-                has_alpha = (
-                    image.mode in {"RGBA", "LA"}
-                    or "transparency" in image.info
-                )
-                if has_alpha:
-                    rgba = image.convert("RGBA")
-                    background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-                    image = Image.alpha_composite(background, rgba).convert("RGB")
-                else:
-                    image = image.convert("RGB")
-
-                edge = min(max(1, int(max_edge)), max(image.size))
-                smallest_candidate = b""
-                while True:
-                    resized = image.copy()
-                    resized.thumbnail(
-                        (edge, edge),
-                        resample=getattr(Image, "Resampling", Image).LANCZOS,
-                    )
-                    for quality in (90, 86, 82, 78, 74, 70, 66):
-                        buffer = BytesIO()
-                        resized.save(
-                            buffer,
-                            format="JPEG",
-                            quality=quality,
-                            optimize=True,
-                            progressive=True,
-                        )
-                        candidate = buffer.getvalue()
-                        if not smallest_candidate or len(candidate) < len(smallest_candidate):
-                            smallest_candidate = candidate
-                        if len(candidate) <= max_bytes:
-                            smallest_candidate = candidate
-                            break
-                    if smallest_candidate and len(smallest_candidate) <= max_bytes:
-                        break
-                    if edge <= 512:
-                        break
-                    edge = max(512, int(edge * 0.8))
-
             stem = re.sub(r"[^A-Za-z0-9._-]+", "_", source_path.stem).strip("._-")
             if not stem:
                 stem = f"reference-{index}"
-            destination = upload_root / f"{index:02d}-{stem[:120]}-muse.jpg"
-            destination.write_bytes(smallest_candidate)
+            destination = upload_root / f"{index:02d}-{stem[:120]}-muse{item['out_ext']}"
+            destination.write_bytes(item["out_bytes"])
             upload_paths.append(str(destination))
         return upload_root, upload_paths
     except Exception:
@@ -194,8 +358,8 @@ def optimize_flow_reference_images(
     paths: list[str],
     *,
     task_id: str = "",
-    max_bytes: int = FLOW_REFERENCE_UPLOAD_MAX_BYTES,
-    max_edge: int = FLOW_REFERENCE_UPLOAD_MAX_EDGE,
+    max_bytes: int | None = None,
+    max_edge: int | None = None,
 ) -> tuple[Path | None, list[str]]:
     """Compress reference images for faster Flow uploads while preserving filenames.
 
@@ -207,111 +371,68 @@ def optimize_flow_reference_images(
     if not source_paths:
         return None, []
 
+    per_image_cap = (
+        FLOW_REFERENCE_UPLOAD_MAX_BYTES if max_bytes is None else max(1, int(max_bytes))
+    )
+    records: list[dict] = []
+    for source_path in source_paths:
+        try:
+            source_size = source_path.stat().st_size
+            with Image.open(source_path) as opened:
+                source_format = str(opened.format or "").upper()
+                edge = max(opened.size)
+                if max_edge is not None:
+                    edge = min(edge, max(1, int(max_edge)))
+                passthrough = (
+                    source_format in {"JPEG", "WEBP"}
+                    and source_size <= per_image_cap
+                    and edge == max(opened.size)
+                )
+                if passthrough:
+                    opened.verify()
+                    out_bytes = source_path.read_bytes()
+                    out_ext = ".webp" if source_format == "WEBP" else ".jpg"
+                    if source_format == "JPEG" and source_path.suffix.lower() == ".jpeg":
+                        out_ext = ".jpeg"
+                else:
+                    rgb_image = _prepare_rgb_image(opened)
+                    while True:
+                        out_bytes, out_ext = _encode_reference_candidate(
+                            rgb_image, edge=edge, allow_webp=source_format == "WEBP",
+                            jpeg_quality=FLOW_PNG_JPEG_QUALITY if source_format == "PNG" else REFERENCE_QUALITY,
+                        )
+                        if len(out_bytes) <= per_image_cap or edge <= 1:
+                            break
+                        edge = max(1, int(edge * math.sqrt(per_image_cap / len(out_bytes)) * 0.97))
+                    rgb_image.close()
+        except Exception as exc:
+            raise ValueError(
+                f"Cannot prepare Flow reference image {source_path.name}: {exc}"
+            ) from exc
+
+        records.append({
+            "source_path": source_path,
+            "out_bytes": out_bytes,
+            "out_ext": out_ext,
+        })
+
     task_tag = re.sub(r"[^A-Za-z0-9]+", "", str(task_id or ""))[:8].lower() or uuid.uuid4().hex[:8]
     upload_root = Path(tempfile.mkdtemp(prefix=f"dola_flow_refs_{task_tag}_"))
     upload_paths: list[str] = []
     used_names: set[str] = set()
-    resample = getattr(Image, "Resampling", Image).LANCZOS
     try:
-        for index, source_path in enumerate(source_paths, start=1):
-            try:
-                source_size = source_path.stat().st_size
-                with Image.open(source_path) as opened:
-                    source_format = str(opened.format or "").upper()
-                    transposed = ImageOps.exif_transpose(opened)
-                    width, height = transposed.size
-                    has_alpha = (
-                        transposed.mode in {"RGBA", "LA"}
-                        or "transparency" in transposed.info
-                    )
-                    if has_alpha:
-                        rgba = transposed.convert("RGBA")
-                        background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-                        rgb_image = Image.alpha_composite(background, rgba).convert("RGB")
-                    else:
-                        rgb_image = transposed.convert("RGB")
-            except Exception as exc:
-                raise ValueError(
-                    f"Cannot prepare Flow reference image {source_path.name}: {exc}"
-                ) from exc
-
-            orig_ext = ".webp" if source_format == "WEBP" else ".jpg"
-            must_compress = (
-                source_size > max_bytes
-                or max(width, height) > max_edge
-                or source_format not in {"JPEG", "WEBP"}
-            )
-            try_smaller = (not must_compress) and (
-                source_size > FLOW_REFERENCE_RECOMPRESS_MIN_BYTES
-            )
-
-            out_bytes: bytes | None = None
-            out_ext = orig_ext
-            if must_compress or try_smaller:
-                edge = min(max(1, int(max_edge)), max(rgb_image.size))
-                best_bytes = b""
-                best_ext = ".jpg"
-                while True:
-                    resized = rgb_image.copy()
-                    resized.thumbnail((edge, edge), resample=resample)
-                    jpeg_best = b""
-                    for quality in (82, 76, 70, 64, 58):
-                        buffer = BytesIO()
-                        resized.save(
-                            buffer,
-                            format="JPEG",
-                            quality=quality,
-                            optimize=True,
-                            progressive=True,
-                        )
-                        candidate = buffer.getvalue()
-                        if not jpeg_best or len(candidate) < len(jpeg_best):
-                            jpeg_best = candidate
-                        if len(candidate) <= max_bytes:
-                            jpeg_best = candidate
-                            break
-                    if not best_bytes or len(jpeg_best) < len(best_bytes):
-                        best_bytes = jpeg_best
-                        best_ext = ".jpg"
-
-                    if source_format == "WEBP":
-                        webp_buffer = BytesIO()
-                        resized.save(
-                            webp_buffer,
-                            format="WEBP",
-                            quality=75,
-                            method=4,
-                        )
-                        webp_bytes = webp_buffer.getvalue()
-                        if len(webp_bytes) < len(best_bytes):
-                            best_bytes = webp_bytes
-                            best_ext = ".webp"
-
-                    if best_bytes and len(best_bytes) <= max_bytes:
-                        break
-                    if edge <= 512:
-                        break
-                    edge = max(512, int(edge * 0.85))
-
-                if must_compress or (best_bytes and len(best_bytes) < source_size):
-                    out_bytes = best_bytes
-                    out_ext = best_ext
-
-            if out_bytes is None:
-                preserved_ext = source_path.suffix.lower()
-                out_ext = preserved_ext if preserved_ext in _PRESERVED_IMAGE_SUFFIXES else orig_ext
-                out_bytes = source_path.read_bytes()
-
+        for index, item in enumerate(records, start=1):
+            source_path = item["source_path"]
             source_stem = unicodedata.normalize("NFC", source_path.stem).strip() or f"reference-{index}"
-            candidate_name = f"{source_stem}{out_ext}"
+            candidate_name = f"{source_stem}{item['out_ext']}"
             duplicate = 2
             while candidate_name.casefold() in used_names:
-                candidate_name = f"{source_stem}-{duplicate}{out_ext}"
+                candidate_name = f"{source_stem}-{duplicate}{item['out_ext']}"
                 duplicate += 1
             used_names.add(candidate_name.casefold())
 
             destination = upload_root / candidate_name
-            destination.write_bytes(out_bytes)
+            destination.write_bytes(item["out_bytes"])
             upload_paths.append(str(destination))
         return upload_root, upload_paths
     except Exception:

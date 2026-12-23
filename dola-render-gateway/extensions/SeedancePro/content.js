@@ -1018,7 +1018,7 @@
     } catch (e) {}
   }
 
-  async function fillWorkerPromptWithRetry(prompt) {
+  async function fillWorkerPromptWithRetry(prompt, mode = 'pro') {
     let lastError = '';
     const waitWindows = [4500, 3000, 2500];
 
@@ -1032,7 +1032,7 @@
       } else {
         try {
           const diagnostics = {};
-          if (await pasteTextIntoDolaInput(prompt, false, 'pro', diagnostics)) {
+          if (await pasteTextIntoDolaInput(prompt, false, mode, diagnostics)) {
             return { success: true, error: '' };
           }
           lastError = `attempt=${attempt + 1} ${JSON.stringify(diagnostics)}`;
@@ -1059,6 +1059,7 @@
     try { request = JSON.parse(event.detail); } catch (e) { return; }
     const requestId = normalizeWorkerPromptRequestId(request?.requestId);
     const prompt = String(request?.prompt || request?.text || '').trim();
+    const mode = request?.mode === 'credit_video' ? 'credit_video' : 'pro';
     if (request?.v !== 1 || !requestId || !prompt) return;
 
     // The Gateway may redispatch the same request while waiting for a
@@ -1067,7 +1068,7 @@
     const existing = pendingWorkerPromptRequests.get(requestId);
     if (existing) return;
 
-    const operation = fillWorkerPromptWithRetry(prompt);
+    const operation = fillWorkerPromptWithRetry(prompt, mode);
     pendingWorkerPromptRequests.set(requestId, operation);
     operation
       .then((result) => respondToWorkerPrompt(requestId, {

@@ -66,7 +66,7 @@ async function writeClipboardText(value) {
 
 export default function UserApiKeysPanel() {
   const [keys, setKeys] = useState([]);
-  const [name, setName] = useState("Seedance API");
+  const [name, setName] = useState("Muse & Flow API");
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [revokingId, setRevokingId] = useState("");
@@ -144,7 +144,7 @@ export default function UserApiKeysPanel() {
       if (!secret) throw new Error("Gateway không trả về key mới. Hãy tải lại danh sách trước khi thử lại.");
       setRevealedKey(secret);
       setNotice("Đã tạo key. Hãy lưu an toàn; bạn có thể sao chép key đang hoạt động từ danh sách bên dưới.");
-      setName("Seedance API");
+      setName("Muse & Flow API");
       await loadKeys();
     } catch (createError) {
       setError(createError?.message || "Không thể tạo API key");
@@ -180,7 +180,7 @@ export default function UserApiKeysPanel() {
         throw new Error("Không thể sao chép tự động; key đầy đủ đã hiển thị phía trên để bạn sao chép thủ công.");
       }
       setCopiedKeyId(key.key_id);
-      setNotice("Đã sao chép API key “" + (key.name || "Seedance API") + "” vào clipboard.");
+      setNotice("Đã sao chép API key “" + (key.name || "Muse & Flow API") + "” vào clipboard.");
       window.setTimeout(() => setCopiedKeyId((current) => current === key.key_id ? "" : current), 1600);
     } catch (copyError) {
       setError(copyError?.message || "Không thể sao chép API key.");
@@ -218,7 +218,7 @@ export default function UserApiKeysPanel() {
         <div><div className="panel-kicker">DEVELOPER ACCESS</div><h2>API cá nhân</h2></div>
         <KeyRound size={18} className="heading-icon" />
       </div>
-      <p className="settings-copy">Key đầu tiên được tự tạo khi bạn mở mục này. Mỗi tài khoản chỉ có tối đa một key đang hoạt động; muốn thay key, hãy thu hồi key hiện tại rồi tạo key mới. Chỉ cần gửi <code>Authorization: Bearer &lt;API_KEY&gt;</code> cho toàn bộ API Seedance, Muse và Google Flow (ảnh và video) — không cần <code>X-MaiVideo-Auth-Token</code> và không trừ credit MaiVideo; tác vụ dùng quota các profile đang kết nối với Gateway.</p>
+      <p className="settings-copy">Hệ thống tự tạo khóa đầu tiên khi bạn mở mục này. Mỗi tài khoản có tối đa một khóa đang hoạt động. Để thay khóa, hãy thu hồi khóa hiện tại rồi tạo khóa mới. Dùng <code>Authorization: Bearer &lt;API_KEY&gt;</code> cho API ảnh và video của Muse và Google Flow. Tác vụ dùng hạn mức của các profile đang kết nối với Gateway và không trừ credit MaiVideo.</p>
 
       {!loading && activeApiKeyCount === 0 ? (
         <form className="user-api-create" onSubmit={createKey}>
@@ -268,7 +268,7 @@ export default function UserApiKeysPanel() {
           <div className="user-api-key-row" key={key.key_id}>
             <KeyRound size={16} className="user-api-key-icon" />
             <div className="user-api-key-info">
-              <strong>{key.name || "Seedance API"}</strong>
+              <strong>{key.name || "Muse & Flow API"}</strong>
               <code>{key.masked_key}</code>
               <small>Tạo {formatDate(key.created_at)} · Dùng gần nhất {formatDate(key.last_used_at)}</small>
             </div>
@@ -287,12 +287,12 @@ export default function UserApiKeysPanel() {
       </div>
 
       <div className="user-api-guide">
-        <div className="user-api-guide-heading"><div><div className="panel-kicker">QUICK START</div><strong>Gọi API tạo video</strong></div><a className="button button-secondary" href="/docs" target="_blank" rel="noreferrer">Mở tài liệu API <ExternalLink size={14} /></a></div>
-        <p>Đặt <code>DOLA_BASE_URL</code> là hostname Studio, rồi thay <code>$SEEDANCE_API_KEY</code> bằng key vừa tạo. API trả về task ID ngay; dùng <code>GET /v1/videos/{"{task_id}"}</code> để kiểm tra đến khi video hoàn tất.</p>
-        <pre><code>{`curl -X POST "$DOLA_BASE_URL/v1/videos/generations" \\
-  -H "Authorization: Bearer $SEEDANCE_API_KEY" \\
+        <div className="user-api-guide-heading"><div><div className="panel-kicker">QUICK START</div><strong>Gọi API tạo video Muse</strong></div><a className="button button-secondary" href="/docs" target="_blank" rel="noreferrer">Mở tài liệu API <ExternalLink size={14} /></a></div>
+        <p>Đặt <code>DOLA_BASE_URL</code> là địa chỉ Studio và <code>STUDIO_API_KEY</code> là khóa của bạn. Lấy <code>id</code> từ phản hồi tạo video Muse, rồi gọi <code>GET /v1/muse/jobs/{"{task_id}"}</code> với cùng khóa để kiểm tra tiến độ. Khi hoàn tất, tải video qua <code>result_url</code>.</p>
+        <pre><code>{`curl -X POST "$DOLA_BASE_URL/v1/muse/videos/generations" \\
+  -H "Authorization: Bearer $STUDIO_API_KEY" \\
   -H "Content-Type: application/json" \\
-  -d '{"model":"seedance-2.5","prompt":"A cinematic shot of a red boat crossing a misty lake.","duration":10,"ratio":"16:9"}'`}</code></pre>
+  -d '{"prompt":"A cinematic shot of a red boat crossing a misty lake.","duration":10,"ratio":"16:9"}'`}</code></pre>
       </div>
     </div>
   );

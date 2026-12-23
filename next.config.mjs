@@ -4,6 +4,8 @@ const nextConfig = {
   // invalidating an active development server.
   distDir: process.env.NEXT_DIST_DIR || ".next",
   poweredByHeader: false,
+  // Includes the entire proxied request body, including Base64 and JSON.
+  experimental: { proxyClientMaxBodySize: "20mb" },
   allowedDevOrigins: [
     "127.0.0.1",
     "localhost",

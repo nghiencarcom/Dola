@@ -1,5 +1,7 @@
 """Browser Account Pool: Manages accounts/ profiles with concurrency control and daily limits."""
 import asyncio
+from contextlib import nullcontext
+import os
 import re
 import shutil
 import sqlite3
@@ -204,6 +206,8 @@ def _configure_sqlite_connection(conn: sqlite3.Connection):
         try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("PRAGMA cache_size=-32000")
             conn.commit()
             return
         except sqlite3.OperationalError as exc:
@@ -331,6 +335,8 @@ class BrowserPool:
                 muse_login_ok INTEGER,
                 muse_login_checked_at REAL DEFAULT 0,
                 muse_video_enabled INTEGER DEFAULT NULL,
+                muse_video_cooldown_until REAL DEFAULT 0,
+                muse_weekly_until REAL DEFAULT 0,
                 muse_video_error TEXT DEFAULT ''
             )
             """
@@ -360,6 +366,8 @@ class BrowserPool:
             ("muse_login_ok", "INTEGER"),
             ("muse_login_checked_at", "REAL DEFAULT 0"),
             ("muse_video_enabled", "INTEGER DEFAULT NULL"),
+            ("muse_video_cooldown_until", "REAL DEFAULT 0"),
+            ("muse_weekly_until", "REAL DEFAULT 0"),
             ("muse_video_error", "TEXT DEFAULT ''"),
             ("proxy_id", "TEXT DEFAULT ''"),
             ("proxy_updated_at", "REAL DEFAULT 0"),
@@ -628,6 +636,10 @@ class BrowserPool:
             if not _sqlite_is_locked(exc):
                 raise
         self._seed_proxy_usage_from_account_usage()
+        self._known_meta_names: set[str] = {
+            str(row[0])
+            for row in self._conn.execute("SELECT name FROM accounts_meta").fetchall()
+        }
         # The registry uses the same SQLite file as account metadata.  It is
         # initialized after the legacy columns above so old installations can
         # upgrade in place without a separate migration command.
@@ -635,8 +647,30 @@ class BrowserPool:
 
     # ===== Account Discovery & Metadata =====
 
+    def list_account_names(self) -> list[str]:
+        if not self.accounts_dir.exists():
+            return []
+        try:
+            with os.scandir(self.accounts_dir) as entries:
+                return sorted(
+                    entry.name
+                    for entry in entries
+                    if not entry.name.startswith(".") and entry.is_dir()
+                )
+        except OSError:
+            return []
+
+    def has_account(self, name: str) -> bool:
+        profile = str(name or "").strip()
+        if not profile or profile.startswith("."):
+            return False
+        return (self.accounts_dir / profile).is_dir()
+
     @_serialized_db
     def _ensure_meta(self, name: str):
+        known = getattr(self, "_known_meta_names", None)
+        if known is not None and name in known:
+            return
         try:
             self._conn.execute(
                 "INSERT OR IGNORE INTO accounts_meta (name, created_at) VALUES (?, ?)",
@@ -645,6 +679,8 @@ class BrowserPool:
             # INSERT OR IGNORE still starts a transaction when the row already
             # exists. Always finish it or health polling can hold the DB lock.
             self._conn.commit()
+            if known is not None:
+                known.add(name)
         except sqlite3.OperationalError as exc:
             self._conn.rollback()
             # Metadata is auxiliary; a concurrent worker must not make the
@@ -652,14 +688,32 @@ class BrowserPool:
             if not _sqlite_is_locked(exc):
                 raise
 
+    @_serialized_db
+    def _ensure_meta_many(self, names: list[str]):
+        if not names:
+            return
+        known = getattr(self, "_known_meta_names", None)
+        missing = [n for n in names if known is None or n not in known]
+        if not missing:
+            return
+        now = time.time()
+        try:
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO accounts_meta (name, created_at) VALUES (?, ?)",
+                [(n, now) for n in missing],
+            )
+            self._conn.commit()
+            if known is not None:
+                known.update(missing)
+        except sqlite3.OperationalError as exc:
+            self._conn.rollback()
+            if not _sqlite_is_locked(exc):
+                raise
+
     @property
     def accounts(self) -> list:
-        if not self.accounts_dir.exists():
-            return []
-        names = sorted(d.name for d in self.accounts_dir.iterdir()
-                       if d.is_dir() and not d.name.startswith("."))
-        for n in names:
-            self._ensure_meta(n)
+        names = self.list_account_names()
+        self._ensure_meta_many(names)
         return names
 
     @_serialized_db
@@ -880,6 +934,16 @@ class BrowserPool:
     def _clear_expired_rate_limits(self):
         now = time.time()
         try:
+            has_expired = self._conn.execute(
+                "SELECT 1 FROM accounts_meta WHERE "
+                "(quota_blocked_until > 0 AND quota_blocked_until <= ?) OR "
+                "(rate_limited_until > 0 AND rate_limited_until <= ?) OR "
+                "(cooldown_reason IN ('risk_control', 'provider_busy') "
+                "AND cooldown_until > 0 AND cooldown_until <= ?) LIMIT 1",
+                (now, now, now),
+            ).fetchone()
+            if has_expired is None:
+                return
             # A quota block is a temporary provider observation, not a manual
             # scheduling preference. At reset, discard the old balance so the
             # next selected profile performs a fresh browser preflight. Keep
@@ -1073,109 +1137,187 @@ class BrowserPool:
             flush=True,
         )
 
-    @_serialized_db
+    def _db_guard(self):
+        return getattr(self, "_db_lock", None) or nullcontext()
+
+    def _list_accounts_db_snapshot(self) -> tuple[list[str], dict[str, sqlite3.Row], dict[str, int], dict[str, dict]]:
+        with self._db_guard():
+            self._clear_expired_rate_limits()
+            names = self.accounts
+            meta_by_name = {
+                str(row["name"]): row
+                for row in self._conn.execute("SELECT * FROM accounts_meta").fetchall()
+            }
+            day_start, next_day_start = _usage_day_bounds()
+            used_by_account = {
+                str(row[0]): max(0, int(row[1] or 0))
+                for row in self._conn.execute(
+                    "SELECT account, COUNT(*) FROM usage_claims "
+                    "WHERE claimed_at>=? AND claimed_at<? GROUP BY account",
+                    (day_start, next_day_start),
+                ).fetchall()
+            }
+            proxy_usage = self._proxy_dispatch_snapshot()
+        return names, meta_by_name, used_by_account, proxy_usage
+
+    def _build_account_record(
+        self,
+        name: str,
+        m,
+        used: int,
+        proxy_public: dict,
+        proxy_usage: dict[str, dict],
+        now: float,
+    ) -> dict:
+        lock = self._locks.get(name)
+        # Both weekly and daily holds affect video only.
+        weekly_until = _safe_float(m["muse_weekly_until"]) if m else 0.0
+        if weekly_until <= now:
+            weekly_until = 0.0
+        video_until = max(weekly_until, _safe_float(m["muse_video_cooldown_until"]) if m else 0.0)
+        if video_until <= now:
+            video_until = 0.0
+        video_enabled = not m or m["muse_video_enabled"] is None or bool(m["muse_video_enabled"])
+        cooldown_until = _safe_float(m["cooldown_until"]) if m else 0.0
+        rate_limited_until = _safe_float(m["rate_limited_until"]) if m else 0.0
+        quota_blocked_until = _safe_float(m["quota_blocked_until"]) if m else 0.0
+        credit_balance = m["credit_balance"] if m else None
+        credit_checked_at = _safe_float(m["credit_checked_at"]) if m else 0.0
+        credit_stale = self._credit_cache_is_stale(
+            credit_balance, credit_checked_at, now=now
+        )
+        google_identity = google_profile_identity(self.accounts_dir / name)
+        muse_setting = m["muse_enabled"] if m else None
+        legacy_default_muse_profile = any(
+            google_emails_match(value, DEFAULT_MUSE_PROFILE_EMAIL)
+            for value in (m["email"] if m else "", google_identity.get("google_email"), name)
+            if value
+        )
+        muse_enabled = bool(muse_setting) if muse_setting is not None else legacy_default_muse_profile
+        proxy_id = str(proxy_public.get("proxy_id") or "").strip()
+        proxy_stats = proxy_usage.get(
+            proxy_id or GLOBAL_PROXY_USAGE_ID,
+            {"dispatches": 0, "last_used_at": 0},
+        )
+        record = {
+            "name": name,
+            "scheduling": bool(m["scheduling"]) if m else True,
+            "muse_weekly_until": weekly_until,
+            "muse_enabled": muse_enabled,
+            # Manual opt-outs remain disabled after the quota deadline.
+            "muse_video_resume_at": video_until if muse_enabled and video_enabled else 0.0,
+            "muse_disabled_reason": str(m["muse_disabled_reason"] or "") if m else "",
+            "flow_enabled": bool(m["flow_enabled"]) if m else False,
+            "flow_disabled_reason": str(m["flow_disabled_reason"] or "") if m else "",
+            "flow_login_ok": (
+                bool(m["flow_login_ok"])
+                if m and m["flow_login_ok"] is not None
+                else None
+            ),
+            "flow_login_checked_at": _safe_float(m["flow_login_checked_at"]) if m else 0,
+            "muse_login_ok": (
+                bool(m["muse_login_ok"])
+                if m and m["muse_login_ok"] is not None
+                else None
+            ),
+            "muse_login_checked_at": _safe_float(m["muse_login_checked_at"]) if m else 0,
+            "muse_video_enabled": video_enabled and not video_until,
+            "muse_video_cooldown_until": video_until,
+            "muse_video_configured": bool(
+                m and m["muse_video_enabled"] is not None
+            ),
+            "muse_video_error": (
+                "Muse hết lượt tạo video. Tạm dừng đến "
+                + datetime.fromtimestamp(video_until, _usage_timezone()).strftime("%H:%M:%S %d/%m/%Y %Z")
+                if video_until else (str(m["muse_video_error"] or "") if m else "")
+            ),
+            "note": m["note"] if m else "",
+            "email": m["email"] if m else "",
+            **google_identity,
+            "created_at": _safe_float(m["created_at"]) if m else 0,
+            "last_used_at": _safe_float(m["last_used_at"]) if m else 0,
+            "login_ok": m["login_ok"] if m else None,
+            "login_checked_at": _safe_float(m["login_checked_at"]) if m else 0,
+            "cooldown_until": cooldown_until,
+            "cooldown_reason": m["cooldown_reason"] if m else "",
+            "cooldown_auto_restore": bool(m["cooldown_auto_restore"]) if m else False,
+            "cooldown_global": bool(m["cooldown_global"]) if m else False,
+            "cooling": cooldown_until > now,
+            "rate_limited_until": rate_limited_until,
+            "rate_limited": rate_limited_until > now,
+            "rate_limit_relogin_pending": bool(m["rate_limit_relogin_pending"]) if m else False,
+            "limit_reason": m["limit_reason"] if m else "",
+            "quota_blocked_until": quota_blocked_until,
+            "quota_blocked": quota_blocked_until > now,
+            "quota_reason": m["quota_reason"] if m else "",
+            "credit_balance": credit_balance,
+            "credit_checked_at": credit_checked_at,
+            "credit_stale": credit_stale,
+            **proxy_public,
+            "proxy_dispatches_today": proxy_stats["dispatches"],
+            "proxy_last_used_at": proxy_stats["last_used_at"],
+            "used_today": used,
+            "limit": DAILY_LIMIT,
+            "remaining": max(0, DAILY_LIMIT - used),
+            "busy": bool(lock and lock.locked()) or name in self._polling_accounts,
+        }
+        record["scheduler_reason"] = self._scheduler_reason(record)
+        # Expose the same readiness decision the dispatcher uses. The UI
+        # must not infer availability from login_ok alone: a valid login
+        # can still be manually disabled, busy, quota-blocked, or paused
+        # by a provider risk/rate-limit response.
+        record["dispatch_eligible"] = (
+            self._schedulable(record) and not record["busy"]
+        )
+        return record
+
     def list_accounts(self) -> list:
         """Dashboard view: combines metadata, quota, and busy status."""
-        self._clear_expired_rate_limits()
+        names, meta_by_name, used_by_account, proxy_usage = self._list_accounts_db_snapshot()
+        proxies_by_id = self.proxy_manager.proxy_public_by_id()
+        default_proxy = self.proxy_manager.default_account_public()
         now = time.time()
-        proxy_usage = self._proxy_dispatch_snapshot()
         out = []
-        for a in self.accounts:
-            m = self._meta(a)
-            used = self.used_today(a)
-            lock = self._locks.get(a)
-            cooldown_until = _safe_float(m["cooldown_until"]) if m else 0.0
-            rate_limited_until = _safe_float(m["rate_limited_until"]) if m else 0.0
-            quota_blocked_until = _safe_float(m["quota_blocked_until"]) if m else 0.0
-            credit_balance = m["credit_balance"] if m else None
-            credit_checked_at = _safe_float(m["credit_checked_at"]) if m else 0.0
-            credit_stale = self._credit_cache_is_stale(
-                credit_balance, credit_checked_at, now=now
+        for a in names:
+            m = meta_by_name.get(a)
+            assigned_proxy_id = (
+                str(m["proxy_id"] or "").strip()
+                if m and "proxy_id" in m.keys()
+                else ""
             )
-            google_identity = google_profile_identity(self.accounts_dir / a)
-            muse_setting = m["muse_enabled"] if m else None
-            legacy_default_muse_profile = any(
-                google_emails_match(value, DEFAULT_MUSE_PROFILE_EMAIL)
-                for value in (m["email"] if m else "", google_identity.get("google_email"), a)
-                if value
-            )
-            proxy_public = self.proxy_manager.account_public(a)
-            proxy_id = str(proxy_public.get("proxy_id") or "").strip()
-            proxy_stats = proxy_usage.get(
-                proxy_id or GLOBAL_PROXY_USAGE_ID,
-                {"dispatches": 0, "last_used_at": 0},
-            )
-            out.append({
-                "name": a,
-                "scheduling": bool(m["scheduling"]) if m else True,
-                "muse_enabled": (
-                    bool(muse_setting)
-                    if muse_setting is not None
-                    else legacy_default_muse_profile
-                ),
-                "muse_disabled_reason": str(m["muse_disabled_reason"] or "") if m else "",
-                "flow_enabled": bool(m["flow_enabled"]) if m else False,
-                "flow_disabled_reason": str(m["flow_disabled_reason"] or "") if m else "",
-                "flow_login_ok": (
-                    bool(m["flow_login_ok"])
-                    if m and m["flow_login_ok"] is not None
-                    else None
-                ),
-                "flow_login_checked_at": _safe_float(m["flow_login_checked_at"]) if m else 0,
-                "muse_login_ok": (
-                    bool(m["muse_login_ok"])
-                    if m and m["muse_login_ok"] is not None
-                    else None
-                ),
-                "muse_login_checked_at": _safe_float(m["muse_login_checked_at"]) if m else 0,
-                "muse_video_enabled": (
-                    bool(m["muse_video_enabled"])
-                    if m and m["muse_video_enabled"] is not None
-                    else True
-                ),
-                "muse_video_configured": bool(
-                    m and m["muse_video_enabled"] is not None
-                ),
-                "muse_video_error": str(m["muse_video_error"] or "") if m else "",
-                "note": m["note"] if m else "",
-                "email": m["email"] if m else "",
-                **google_identity,
-                "created_at": _safe_float(m["created_at"]) if m else 0,
-                "last_used_at": _safe_float(m["last_used_at"]) if m else 0,
-                "login_ok": m["login_ok"] if m else None,
-                "login_checked_at": _safe_float(m["login_checked_at"]) if m else 0,
-                "cooldown_until": cooldown_until,
-                "cooldown_reason": m["cooldown_reason"] if m else "",
-                "cooldown_auto_restore": bool(m["cooldown_auto_restore"]) if m else False,
-                "cooldown_global": bool(m["cooldown_global"]) if m else False,
-                "cooling": cooldown_until > now,
-                "rate_limited_until": rate_limited_until,
-                "rate_limited": rate_limited_until > now,
-                "rate_limit_relogin_pending": bool(m["rate_limit_relogin_pending"]) if m else False,
-                "limit_reason": m["limit_reason"] if m else "",
-                "quota_blocked_until": quota_blocked_until,
-                "quota_blocked": quota_blocked_until > now,
-                "quota_reason": m["quota_reason"] if m else "",
-                "credit_balance": credit_balance,
-                "credit_checked_at": credit_checked_at,
-                "credit_stale": credit_stale,
-                **proxy_public,
-                "proxy_dispatches_today": proxy_stats["dispatches"],
-                "proxy_last_used_at": proxy_stats["last_used_at"],
-                "used_today": used,
-                "limit": DAILY_LIMIT,
-                "remaining": max(0, DAILY_LIMIT - used),
-                "busy": bool(lock and lock.locked()) or a in self._polling_accounts,
-            })
-            out[-1]["scheduler_reason"] = self._scheduler_reason(out[-1])
-            # Expose the same readiness decision the dispatcher uses. The UI
-            # must not infer availability from login_ok alone: a valid login
-            # can still be manually disabled, busy, quota-blocked, or paused
-            # by a provider risk/rate-limit response.
-            out[-1]["dispatch_eligible"] = (
-                self._schedulable(out[-1]) and not out[-1]["busy"]
+            proxy_public = proxies_by_id.get(assigned_proxy_id) or default_proxy
+            out.append(
+                self._build_account_record(
+                    a,
+                    m,
+                    used_by_account.get(a, 0),
+                    proxy_public,
+                    proxy_usage,
+                    now,
+                )
             )
         return out
+
+    def get_account(self, name: str) -> dict | None:
+        """Return one profile's dashboard/readiness record without scanning all accounts."""
+        profile = str(name or "").strip()
+        if not self.has_account(profile):
+            return None
+        with self._db_guard():
+            self._clear_expired_rate_limits()
+            self._ensure_meta(profile)
+            m = self._meta(profile)
+            used = self.used_today(profile)
+            proxy_usage = self._proxy_dispatch_snapshot()
+        proxy_public = self.proxy_manager.account_public(profile)
+        return self._build_account_record(
+            profile,
+            m,
+            used,
+            proxy_public,
+            proxy_usage,
+            time.time(),
+        )
 
     @_serialized_db
     def set_scheduling(self, name: str, on: bool, manual: bool = False):
@@ -1290,6 +1432,18 @@ class BrowserPool:
         self._conn.commit()
 
     @_serialized_db
+    def pause_muse_video_until(self, name: str, until: float, *, weekly: bool = False) -> float:
+        """Store the video deadline separately from manual service preferences."""
+        self._ensure_meta(name)
+        field = "muse_weekly_until" if weekly else "muse_video_cooldown_until"
+        with self._conn:
+            self._conn.execute(
+                f"UPDATE accounts_meta SET {field}=MAX(COALESCE({field}, 0), ?) WHERE name=?",
+                (float(until), name),
+            )
+            return float(self._meta(name)[field])
+
+    @_serialized_db
     def set_muse_video_enabled(self, name: str, enabled: bool, reason: str = ""):
         """Store per-profile Muse video eligibility independently from image access."""
         self._ensure_meta(name)
@@ -1321,7 +1475,7 @@ class BrowserPool:
             self._conn.execute(
                 "UPDATE accounts_meta SET email=?, scheduling=?, muse_enabled=?, flow_enabled=?, "
                 "flow_login_ok=NULL, flow_login_checked_at=0, login_ok=0, "
-                "login_checked_at=0, muse_login_ok=NULL, muse_login_checked_at=0, cooldown_until=0, cooldown_reason='', "
+                "login_checked_at=0, muse_login_ok=0, muse_login_checked_at=0, cooldown_until=0, cooldown_reason='', "
                 "cooldown_auto_restore=0, cooldown_global=0, "
                 "rate_limited_until=0, rate_limit_relogin_pending=0, limit_reason='', quota_blocked_until=0, "
                 "quota_reason='', credit_disabled=0 WHERE name=?",
@@ -1523,16 +1677,23 @@ class BrowserPool:
             "UPDATE accounts_meta SET note=? WHERE name=?", (note, name))
         self._conn.commit()
 
-    @_serialized_db
     def delete_account(self, name: str):
-        lock = self._locks.get(name)
-        if lock and lock.locked():
-            raise RuntimeError("Account is generating video, cannot delete")
-        d = self.accounts_dir / name
-        if d.exists():
-            shutil.rmtree(d)
-        self._conn.execute("DELETE FROM accounts_meta WHERE name=?", (name,))
-        self._conn.commit()
+        trash_dir = None
+        with self._db_guard():
+            lock = self._locks.get(name)
+            if lock and lock.locked():
+                raise RuntimeError("Account is generating video, cannot delete")
+            d = self.accounts_dir / name
+            if d.exists():
+                trash_dir = self.accounts_dir / f".deleting-{name}-{uuid.uuid4().hex}"
+                d.rename(trash_dir)
+            self._conn.execute("DELETE FROM accounts_meta WHERE name=?", (name,))
+            self._conn.commit()
+            known = getattr(self, "_known_meta_names", None)
+            if known is not None:
+                known.discard(name)
+        if trash_dir is not None and trash_dir.exists():
+            shutil.rmtree(trash_dir, ignore_errors=True)
 
     def account_lock(self, name: str) -> asyncio.Lock:
         """Returns the shared in-process lock for a persistent profile."""
@@ -2136,7 +2297,7 @@ class BrowserPool:
             proxy_unavailable = False
             risk_control_attempts = 0
             accounts = sorted(
-                self.list_accounts(),
+                await asyncio.to_thread(self.list_accounts),
                 key=lambda item: (
                     # The internal account quota is the primary fairness
                     # target. Proxy health and active proxy load are only
@@ -2423,7 +2584,7 @@ class BrowserPool:
                             result.get("conversation_id"),
                             task_id=task_id,
                         )
-                        with self._db_lock:
+                        with self._db_guard():
                             self._conn.execute(
                                 "UPDATE accounts_meta SET last_used_at=? WHERE name=?",
                                 (time.time(), account))

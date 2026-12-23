@@ -20,7 +20,7 @@ from muse_batch import (
     MUSE_RENDER_PENDING_MESSAGE,
     MUSE_REFERENCE_UPLOAD_TIMEOUT_MS,
     MUSE_REFERENCE_UPLOAD_TIMEOUT_SEC,
-    MUSE_VIDEO_DAILY_LIMIT_RETRY_LIMIT,
+    MUSE_VIDEO_QUOTA_RETRY_LIMIT,
     MUSE_VIDEO_RENDER_TIMEOUT_SEC,
     MUSE_CHAT_SWITCHER_UNAVAILABLE_MESSAGE,
     _artifact_buttons,
@@ -65,6 +65,9 @@ class FakeButton:
         self.belongs_to_submitted_turn = belongs_to_submitted_turn
         self.clicked = False
 
+    async def element_handle(self, timeout=None):
+        return self
+
     async def get_attribute(self, name):
         return self.label if name == "aria-label" else ""
 
@@ -93,6 +96,9 @@ class FakeButton:
 class FakeButtons:
     def __init__(self, items):
         self.items = items
+
+    async def evaluate_all(self, expression):
+        return [item.label for item in self.items]
 
     async def count(self):
         return len(self.items)
@@ -219,6 +225,20 @@ class MusePromptSubmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(composer.fill_calls, [prompt])
         self.assertEqual(page.messages, [prompt])
         self.assertEqual(send_button.click_count, 1)
+
+    async def test_waits_for_late_send_button_instead_of_typing_enter(self):
+        page = self.Page()
+        page.composer = self.Composer(page)
+        button = self.SendButton(page)
+
+        async def mount_button(milliseconds):
+            if milliseconds == 250:
+                page.buttons = [button]
+
+        page.wait_for_timeout = mount_button
+        await _submit_prompt(page, page.composer, "A paper boat")
+        self.assertEqual(button.click_count, 1)
+        self.assertEqual(page.composer.enter_count, 0)
 
     async def test_uncertain_send_uses_enter_only_once_and_never_retries(self):
         page = self.Page(accept_enter=False)
@@ -807,6 +827,36 @@ class MuseRecoveryMatchingTests(unittest.IsolatedAsyncioTestCase):
 
 
 class MuseArtifactSelectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resume_matches_only_unique_unchanged_filename_in_saved_thread(self):
+        page = FakePage(["Open generated video scene.mp4", "Open animated video other.mp4"])
+        opened = await _open_new_artifact(
+            page, "", "video", 0, selected_artifact_label="Open animated video scene.mp4",
+            conversation_scoped=True,
+        )
+        self.assertEqual(opened, page.buttons[0].label)
+        self.assertTrue(page.buttons[0].clicked)
+        self.assertFalse(page.buttons[1].clicked)
+
+    def test_ready_muse_player_blob_excludes_avatar_stale_and_ambiguous_players(self):
+        player = dict(kind="video", visible=True, in_video_player=True, video_ready=True,
+                      src="blob:https://muse.ai/generated", area=400000)
+        avatar = dict(player, in_video_player=False, is_avatar=True, src="blob:https://muse.ai/avatar")
+        snap = dict(viewer_scoped=True, viewer_media=[avatar, player])
+        def select(previous=()):
+            return _visible_viewer_sources(snap, set(previous), "video", "Open animated video scene.mp4")
+        self.assertEqual([x["src"] for x in select()], [player["src"]])
+        self.assertFalse(select([player["src"]]))
+        player["video_ready"] = False
+        self.assertFalse(select())
+        player["video_ready"] = True
+        snap["viewer_media"].append(dict(player, src="blob:https://muse.ai/other"))
+        self.assertFalse(select())
+        snap["viewer_media"] = [avatar]
+        self.assertFalse(select())
+        snap = dict(viewer_scoped=False, videos=[avatar, player])
+        self.assertEqual([x["src"] for x in select()], [player["src"]])
+        self.assertFalse(select([player["src"]]))
+
     async def test_space_export_menu_is_preferred_over_chat_menus(self):
         class Button:
             def __init__(self, embedded=False):
@@ -921,10 +971,10 @@ class MuseArtifactSelectionTests(unittest.IsolatedAsyncioTestCase):
         Page.frames.append(Frame())
         self.assertIsNone(await _artifact_video_download_link(Page()))
 
-    def test_video_render_wait_window_is_5_minutes(self):
-        self.assertEqual(MUSE_VIDEO_RENDER_TIMEOUT_SEC, 300)
-        self.assertIn("300 giây", MUSE_RENDER_PENDING_MESSAGE)
-        self.assertEqual(server.MUSE_RENDER_MAX_WAIT_SEC, 300)
+    def test_video_render_wait_window_is_10_minutes(self):
+        self.assertEqual(MUSE_VIDEO_RENDER_TIMEOUT_SEC, 600)
+        self.assertIn("600 giây", MUSE_RENDER_PENDING_MESSAGE)
+        self.assertEqual(server.MUSE_RENDER_MAX_WAIT_SEC, 600)
 
     async def test_viewer_download_button_must_be_inside_matching_artifact_viewer(self):
         class Button:
@@ -1078,7 +1128,7 @@ class MuseArtifactSelectionTests(unittest.IsolatedAsyncioTestCase):
         ))
         error = MuseVideoDailyLimitError("Đã hết lượt tạo video trong 24 giờ qua.")
         self.assertEqual(error.failure_code, "MUSE_VIDEO_DAILY_LIMIT")
-        self.assertIn("hết lượt tạo video trong 24 giờ qua", str(error))
+        self.assertIn("hết lượt tạo video trong 24 giờ qua", error.response_excerpt)
 
     def test_prompt_refusal_error_keeps_a_bounded_response_excerpt(self):
         error = MusePromptRefusalError(" I can't make this video. " * 80)
@@ -1160,6 +1210,58 @@ class MuseArtifactSelectionTests(unittest.IsolatedAsyncioTestCase):
         unscoped = dict(snapshot, viewer_scoped=False)
         self.assertEqual(_visible_viewer_sources(unscoped, set(), "image", selected), [])
 
+    def test_image_viewer_prefers_full_res_preview_over_blurred_backdrop_blobs(self):
+        selected = "Open generated image Chân dung tưởng niệm kép 9:16 Chân dung tưởng niệm kép 9:16"
+        snapshot = {
+            "viewer_scoped": True,
+            "viewer_media": [
+                {
+                    "src": "blob:https://muse.ai/backdrop-lowres",
+                    "kind": "img",
+                    "width": 498,
+                    "height": 885,
+                    "natural_area": 498 * 885,
+                    "in_image_preview": False,
+                    "visible": True,
+                    "area": 3600,
+                },
+                {
+                    "src": "blob:https://muse.ai/backdrop-lowres",
+                    "kind": "img",
+                    "width": 498,
+                    "height": 885,
+                    "natural_area": 498 * 885,
+                    "in_image_preview": False,
+                    "visible": True,
+                    "area": 1_843_200,
+                },
+                {
+                    "src": "blob:https://muse.ai/fullres-preview",
+                    "kind": "img",
+                    "width": 1152,
+                    "height": 2048,
+                    "natural_area": 1152 * 2048,
+                    "in_image_preview": True,
+                    "visible": True,
+                    "area": 172_640,
+                },
+                {
+                    "src": "blob:https://muse.ai/backdrop-lowres",
+                    "kind": "img",
+                    "width": 498,
+                    "height": 885,
+                    "natural_area": 498 * 885,
+                    "in_image_preview": True,
+                    "visible": True,
+                    "area": 172_701,
+                },
+            ],
+            "images": [],
+        }
+
+        found = _visible_viewer_sources(snapshot, set(), "image", selected)
+        self.assertEqual([item["src"] for item in found], ["blob:https://muse.ai/fullres-preview"])
+
     def test_downloaded_filename_must_match_the_selected_chat_artifact(self):
         selected = "Open animated video cooking-sequence-part1-15s.mp4"
 
@@ -1173,34 +1275,6 @@ class MuseArtifactSelectionTests(unittest.IsolatedAsyncioTestCase):
             "media-generation-momo-frog-0-aac3e018.webp",
             "Open generated image MOMO the frog with huge brown eyes",
         ))
-
-    def test_title_only_image_artifact_uses_one_image_from_selected_viewer(self):
-        selected = "Open generated image MOMO the frog with huge brown eyes"
-        snapshot = {
-            "viewer_scoped": True,
-            "viewer_media": [
-                {"src": "https://cdn.example/media-generation-momo-frog-aac3.webp", "kind": "img", "visible": True, "area": 240_000},
-            ],
-            "images": [
-                {"src": "https://cdn.example/old-chat.webp", "visible": True, "area": 500_000},
-            ],
-        }
-
-        found = _visible_viewer_sources(snapshot, set(), "image", selected)
-        self.assertEqual(
-            [item["src"] for item in found],
-            ["https://cdn.example/media-generation-momo-frog-aac3.webp"],
-        )
-
-        ambiguous = dict(snapshot)
-        ambiguous["viewer_media"] = [
-            *snapshot["viewer_media"],
-            {"src": "https://cdn.example/another.webp", "kind": "img", "visible": True, "area": 200_000},
-        ]
-        self.assertEqual(_visible_viewer_sources(ambiguous, set(), "image", selected), [])
-
-        unscoped = dict(snapshot, viewer_scoped=False)
-        self.assertEqual(_visible_viewer_sources(unscoped, set(), "image", selected), [])
 
     def test_video_duration_mismatch_is_not_marked_complete(self):
         from unittest.mock import patch
@@ -1313,6 +1387,11 @@ class MuseArtifactSelectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(opened)
         self.assertFalse(page.buttons[0].clicked)
         self.assertTrue(page.buttons[1].clicked)
+
+    async def test_reordered_artifact_is_not_opened_from_a_stale_index(self):
+        page = FakePage(["Open animated video other.mp4"])
+        with patch.object(FakeButtons, "evaluate_all", return_value=["Open animated video intended.mp4"]):
+            self.assertEqual(await _artifact_buttons(page, "video"), [])
 
     async def test_animated_video_label_is_detected_and_matched_by_message_context(self):
         prompt = "A red lantern over a calm river"
@@ -2279,6 +2358,22 @@ class MuseBatchStoreTests(unittest.TestCase):
             "api_key_hash": api_key_hash,
         }
 
+    def test_video_download_recovery_requires_saved_video_and_never_queues_prompt(self):
+        row = self.row("existing", "original", "owner", None)
+        row["media_type"] = "video"
+        self.store.create_many([row])
+        self.store.update("existing", status="failed", submitted_prompt="Test",
+                          failure_code="MUSE_RENDER_WAIT_EXHAUSTED", started_at=1,
+                          conversation_url="https://muse.ai/thread/11111111-1111-1111-1111-111111111111")
+        self.assertIsNone(self.store.resume_video_download("existing"))
+        self.store.update("existing", selected_artifact_label="Open animated video result.mp4")
+        self.assertEqual(self.store.resume_video_download("existing"), "original")
+        self.assertIsNone(self.store.resume_video_download("existing"))
+        recovered = self.store.get("existing")
+        self.assertEqual((recovered["status"], recovered["submission_state"]), ("processing", "polling"))
+        self.assertGreater(recovered["started_at"], 1)
+        self.assertEqual(recovered["account"], "profile-a")
+
     def test_public_task_queries_are_scoped_to_owner_or_api_key(self):
         self.store.create_many([
             self.row("muse-a", "batch-a", "owner-a", "key-a"),
@@ -2543,7 +2638,7 @@ class MuseBatchStoreTests(unittest.TestCase):
             "profile-a",
             "profile-b",
             "b@example.com",
-            max_retries=MUSE_VIDEO_DAILY_LIMIT_RETRY_LIMIT,
+            max_retries=MUSE_VIDEO_QUOTA_RETRY_LIMIT,
         ))
 
         self.assertTrue(self.store.claim_for_account("muse-daily-limit-rotate", "profile-b"))
@@ -2558,7 +2653,7 @@ class MuseBatchStoreTests(unittest.TestCase):
             "profile-b",
             "profile-a",
             "a@example.com",
-            max_retries=MUSE_VIDEO_DAILY_LIMIT_RETRY_LIMIT,
+            max_retries=MUSE_VIDEO_QUOTA_RETRY_LIMIT,
         ))
         self.assertFalse(self.store.retry_after_profile_restriction(
             "muse-daily-limit-rotate",
@@ -2571,7 +2666,7 @@ class MuseBatchStoreTests(unittest.TestCase):
             "profile-b",
             "profile-c",
             "c@example.com",
-            max_retries=MUSE_VIDEO_DAILY_LIMIT_RETRY_LIMIT,
+            max_retries=MUSE_VIDEO_QUOTA_RETRY_LIMIT,
         ))
         retried = self.store.get("muse-daily-limit-rotate")
         self.assertEqual(retried["account"], "profile-c")
@@ -2739,7 +2834,7 @@ class MuseBatchStoreTests(unittest.TestCase):
                     self.assertTrue(server._expire_muse_render_wait(self.store.get(task_id)))
             result = self.store.get(task_id)
             self.assertEqual(result["failure_code"], "MUSE_RENDER_WAIT_EXHAUSTED")
-            self.assertIn("5 phút", result["error"])
+            self.assertIn("10 phút", result["error"])
             self.assertEqual(result["conversation_url"], thread)
             self.assertEqual(result["submitted_prompt"], "saved prompt")
             self.store.recover_after_restart()
@@ -2881,6 +2976,20 @@ class MuseBatchStoreTests(unittest.TestCase):
         self.assertEqual((task["status"], task["submission_state"]), ("processing", "polling"))
         self.assertEqual(task["submitted_prompt"], instruction)
         self.assertEqual(self.store.pending_batch_ids(), ["batch-poll-timeout"])
+
+    def test_restart_preserves_terminal_missing_video_thread(self):
+        row = self.row("no-thread", "missing", "owner-a", None)
+        row["media_type"] = "video"
+        self.store.create_many([row])
+        error = server.MuseUntrackedRenderPendingError("video", 300)
+        self.store.update(
+            "no-thread", status="failed", submission_state="failed",
+            submitted_prompt="Create a video", failure_code=error.failure_code,
+            error=str(error), finished_at=time.time(),
+        )
+        self.assertEqual(self.store.recover_after_restart(), {"queued": 0, "polling": 0})
+        self.assertEqual(self.store.get("no-thread")["status"], "failed")
+        self.assertEqual(self.store.get("no-thread")["error"], str(error))
 
     def test_restart_recovers_recent_600_900_and_1800_second_video_timeouts_poll_only(self):
         for task_id, seconds in (

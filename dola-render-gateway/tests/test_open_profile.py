@@ -10,18 +10,29 @@ from unittest.mock import AsyncMock, MagicMock
 class OpenProfileTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         tree = ast.parse((Path(__file__).parents[1] / "server.py").read_text())
-        function = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef)
-                        and n.name == "_open_account_profile")
+        names = {"_pool_account_by_name", "_profile_sync_targets", "_open_account_profile"}
+        functions = [
+            n for n in tree.body
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in names
+        ]
         self.lock = asyncio.Lock()
         self.pool = MagicMock()
         self.pool.account_is_busy.return_value = False
         self.pool.account_lock.return_value = self.lock
+        self.pool.get_account.return_value = {"name": "test-profile", "scheduling": True}
         self.playwright = MagicMock()
         self.playwright.return_value.start = AsyncMock(side_effect=RuntimeError("launch failed"))
-        scope = dict(asyncio=asyncio, OPEN_PROFILE_GUARD=asyncio.Lock(),
-                     OPEN_PROFILE_SESSIONS={}, JOBS={}, pool=self.pool,
-                     async_playwright=self.playwright)
-        exec(compile(ast.Module(body=[function], type_ignores=[]), "server.py", "exec"), scope)
+        scope = dict(
+            asyncio=asyncio,
+            OPEN_PROFILE_GUARD=asyncio.Lock(),
+            OPEN_PROFILE_SESSIONS={},
+            JOBS={},
+            pool=self.pool,
+            async_playwright=self.playwright,
+            _run_fast=asyncio.to_thread,
+            _run_slow_io=asyncio.to_thread,
+        )
+        exec(compile(ast.Module(body=functions, type_ignores=[]), "server.py", "exec"), scope)
         self.open_profile = scope["_open_account_profile"]
 
     async def test_proxy_failure_releases_lock_and_allows_retry(self):

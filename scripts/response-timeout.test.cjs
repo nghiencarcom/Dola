@@ -88,3 +88,32 @@ test("successful account responses keep their original status and payload", asyn
   assert.equal(result.status, 200);
   assert.equal(result.body.accounts[0].name, "profile");
 });
+
+test("account PATCH grants 180s verification timeout for flow_enabled=true", async () => {
+  const seenTimeouts = [];
+  const originalTimeout = AbortSignal.timeout;
+  AbortSignal.timeout = (ms) => {
+    seenTimeouts.push(ms);
+    return originalTimeout.call(AbortSignal, ms);
+  };
+  try {
+    const api = await load("app/api/accounts/[name]/route.js", async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ ok: true }),
+    }));
+    const flowResult = await api.PATCH(
+      { json: async () => ({ flow_enabled: true }) },
+      { params: Promise.resolve({ name: "profile-1" }) }
+    );
+    const noteResult = await api.PATCH(
+      { json: async () => ({ note: "hello" }) },
+      { params: Promise.resolve({ name: "profile-1" }) }
+    );
+    assert.equal(flowResult.status, 200);
+    assert.equal(noteResult.status, 200);
+    assert.deepEqual(seenTimeouts, [180000, 15000]);
+  } finally {
+    AbortSignal.timeout = originalTimeout;
+  }
+});

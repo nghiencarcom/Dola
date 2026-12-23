@@ -29,6 +29,21 @@ class AccountCredentialStore:
         self.key_path = Path(key_path or config.CREDENTIALS_KEY_FILE)
         self._lock = threading.RLock()
         self._fernet = Fernet(self._load_key())
+        self._cached_stat: tuple[int, int] | None = None
+        self._cached_records: dict[str, str] | None = None
+        self._cached_valid_names: set[str] | None = None
+
+    def _stat_signature(self) -> tuple[int, int] | None:
+        try:
+            st = os.stat(self.path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _invalidate_cache(self) -> None:
+        self._cached_stat = None
+        self._cached_records = None
+        self._cached_valid_names = None
 
     def _load_key(self) -> bytes:
         configured = str(config.CREDENTIALS_KEY or "").strip()
@@ -95,53 +110,42 @@ class AccountCredentialStore:
                 pass
 
     def _read_records(self) -> dict[str, str]:
-        if not self.path.exists():
-            return {}
-        try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise CredentialStoreError(
-                "Không đọc được kho thông tin đăng nhập đã mã hoá"
-            ) from exc
-        if not isinstance(raw, dict):
-            raise CredentialStoreError("Kho thông tin đăng nhập có định dạng không hợp lệ")
-        return {
-            str(name): token
-            for name, token in raw.items()
-            if isinstance(name, str) and isinstance(token, str) and token
-        }
+        with self._lock:
+            stat_sig = self._stat_signature()
+            if stat_sig is None:
+                self._invalidate_cache()
+                return {}
+            if self._cached_records is not None and self._cached_stat == stat_sig:
+                return dict(self._cached_records)
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                self._invalidate_cache()
+                return {}
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise CredentialStoreError(
+                    "Không đọc được kho thông tin đăng nhập đã mã hoá"
+                ) from exc
+            if not isinstance(raw, dict):
+                raise CredentialStoreError("Kho thông tin đăng nhập có định dạng không hợp lệ")
+            records = {
+                str(name): token
+                for name, token in raw.items()
+                if isinstance(name, str) and isinstance(token, str) and token
+            }
+            self._cached_stat = self._stat_signature()
+            self._cached_records = records
+            self._cached_valid_names = None
+            return dict(records)
 
     def _write_records(self, records: dict[str, str]) -> None:
         payload = json.dumps(records, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         self._atomic_write(self.path, payload.encode("utf-8"))
+        self._cached_stat = self._stat_signature()
+        self._cached_records = dict(records)
+        self._cached_valid_names = None
 
-    def save(self, name: str, email: str, password: str, totp: str = "") -> None:
-        profile = str(name or "").strip()
-        address = str(email or "").strip()
-        secret = str(password or "")
-        if not profile or not address or not secret:
-            raise CredentialStoreError("Thiếu dữ liệu để lưu thông tin đăng nhập")
-        record = {
-            "email": address,
-            "password": secret,
-            "totp": str(totp or "").strip(),
-        }
-        token = self._fernet.encrypt(
-            json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        ).decode("ascii")
-        with self._lock:
-            records = self._read_records()
-            records[profile] = token
-            self._write_records(records)
-
-    def get(self, name: str) -> dict[str, str] | None:
-        profile = str(name or "").strip()
-        if not profile:
-            return None
-        with self._lock:
-            token = self._read_records().get(profile)
-        if not token:
-            return None
+    def _decrypt_record(self, token: str) -> dict[str, str]:
         try:
             raw = self._fernet.decrypt(token.encode("ascii"))
             record = json.loads(raw.decode("utf-8"))
@@ -157,8 +161,65 @@ class AccountCredentialStore:
             "totp": str(record.get("totp") or "").strip(),
         }
 
+    def save(self, name: str, email: str, password: str, totp: str = "") -> None:
+        self.save_many([(name, email, password, totp)])
+
+    def save_many(self, items: list[tuple[str, str, str, str]]) -> None:
+        if not items:
+            return
+        encrypted: dict[str, str] = {}
+        for name, email, password, totp in items:
+            profile = str(name or "").strip()
+            address = str(email or "").strip()
+            secret = str(password or "")
+            if not profile or not address or not secret:
+                raise CredentialStoreError("Thiếu dữ liệu để lưu thông tin đăng nhập")
+            record = {
+                "email": address,
+                "password": secret,
+                "totp": str(totp or "").strip(),
+            }
+            encrypted[profile] = self._fernet.encrypt(
+                json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            ).decode("ascii")
+        with self._lock:
+            records = self._read_records()
+            records.update(encrypted)
+            self._write_records(records)
+
+    def get(self, name: str) -> dict[str, str] | None:
+        profile = str(name or "").strip()
+        if not profile:
+            return None
+        with self._lock:
+            token = self._read_records().get(profile)
+        if not token:
+            return None
+        return self._decrypt_record(token)
+
+    def saved_names(self) -> set[str]:
+        with self._lock:
+            records = self._read_records()
+            if not records:
+                self._cached_valid_names = set()
+                return set()
+            if self._cached_valid_names is not None and self._cached_records is not None:
+                return set(self._cached_valid_names)
+            valid: set[str] = set()
+            for name, token in records.items():
+                try:
+                    self._decrypt_record(token)
+                except CredentialStoreError:
+                    continue
+                valid.add(name)
+            self._cached_valid_names = valid
+            return set(valid)
+
     def has(self, name: str) -> bool:
-        return self.get(name) is not None
+        profile = str(name or "").strip()
+        if not profile:
+            return False
+        return profile in self.saved_names()
 
     def delete(self, name: str) -> None:
         profile = str(name or "").strip()

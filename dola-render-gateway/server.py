@@ -1,18 +1,23 @@
 """Dola Pool: OpenAI-compatible Video API (FastAPI) and Admin Dashboard.
 
 Endpoints (Asynchronous 2-stage):
-POST /v1/videos/generations -> Create task (status=queued)
-GET  /v1/videos/<id>         -> Query task status (queued/submitting/processing/completed/failed)
+POST /v1/{muse,flow}/videos/generations -> Create task (status=queued)
+GET  /v1/{muse,flow}/jobs/<id> -> Query task status
+GET  /v1/videos/<id>         -> Query legacy video status
 GET  /videos/<file>          -> Static video download server
 
 Admin Dashboard: GET / -> web/index.html; Admin API /api/admin/*
 """
 import asyncio
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+import functools
 import hashlib
 import hmac
 import json
+import math
 import os
 import random
 import re
@@ -31,6 +36,7 @@ from typing import Literal
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -40,8 +46,9 @@ from PIL import Image as PILImage
 import config
 from image_history import read_image_history
 from muse_image_credit import settle_image_credit
+from muse_remail_login import fetch_remail_items, poll_remail_verification_code
 from seedance_video_credit import settle_seedance_video_credit
-from prompt_format import video_prompt, pro_video_prompt
+from prompt_format import video_prompt, pro_video_prompt, strip_generated_video_envelope
 from prompt_format import ensure_sketch_color_restoration, SKETCH_COLOR_RESTORATION_MARKER
 from prompt_safety import rewrite_sensitive_prompt
 from sketch_fallback import SketchFallbackError, create_pencil_sketches
@@ -81,6 +88,7 @@ from muse_batch import (
     MuseProfileDisconnectedError,
     MusePendingTaskLimitExceeded,
     MuseImageRenderTimeoutError,
+    MuseImageSafetyBlockError,
     MusePromptIncompleteError,
     MusePromptNotVisibleError,
     MusePromptRefusalError,
@@ -88,11 +96,15 @@ from muse_batch import (
     MuseReferenceImageRefusalError,
     MuseThreadUrlUnavailableError,
     MuseUntrackedRenderPendingError,
+    MuseVideoArtifactStalledError,
+    MuseVideoSafetyBlockError,
     MuseUpstreamGenerationError,
     MuseVideoDailyLimitError,
+    MuseVideoLimitError,
+    MuseVideoWeeklyLimitError,
     MUSE_IMAGE_RENDER_TIMEOUT_SEC,
     MUSE_REFERENCE_IMAGE_RETRY_LIMIT,
-    MUSE_VIDEO_DAILY_LIMIT_RETRY_LIMIT,
+    MUSE_VIDEO_QUOTA_RETRY_LIMIT,
     MuseRenderPendingError,
     MUSE_PROMPT_RECOVERY_PENDING_MESSAGE,
     MUSE_RENDER_PENDING_MESSAGE,
@@ -111,7 +123,7 @@ from muse_batch import (
     _visible_composer,
     generate_muse_media,
 )
-from patchright.async_api import async_playwright
+from patchright.async_api import TimeoutError as PlaywrightTimeoutError, async_playwright
 from profile_identity import google_emails_match
 from proxy_manager import (
     MAX_PROXYFB_LINES,
@@ -165,50 +177,26 @@ app = FastAPI(
     title="MaiVideo Generation API",
     version="1.0.0",
     description="""
-API tạo video Seedance và media Muse.ai, Google Flow qua Dola Gateway. Trong MaiVideo Studio, mở **Cài đặt → API cá nhân** để lấy key (key đầu tiên được tạo tự động, mỗi tài khoản tối đa 1 key đang hoạt động; có thể sao chép lại key đang hoạt động từ danh sách hoặc thu hồi để tạo key mới).
-
-API key cá nhân đã gắn sẵn với tài khoản và email MaiVideo của bạn (`owner_id` / `owner_email`).
-
-- **Mọi endpoint công khai** (`/v1/videos/*`, `/v1/muse/*`, `/v1/flow/*` — bao gồm tạo ảnh, tạo video, batch, theo dõi trạng thái và retry): **chỉ cần** header `Authorization: Bearer <API_KEY>` — **không cần** `X-MaiVideo-Auth-Token` hay `X-Auth-Token` và **không trừ credit MaiVideo**.
-
-## Bắt đầu nhanh
-
-Thay `YOUR_API_KEY` bằng key cá nhân. Lưu `id` trong phản hồi để poll trạng thái:
-
-```bash
-curl -X POST "https://seedance.maivideo.top/v1/videos/generations" \
-  -H "Authorization: Bearer YOUR_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"model":"seedance-2.5","chat_mode":"Fast","prompt":"A cinematic shot of a red boat crossing a misty lake.","duration":10,"ratio":"16:9"}'
-```
-
-## Tạo một video Seedance
-
-Gọi `POST /v1/videos/generations` với `model` (`seedance-2.5`), `prompt`, `duration` (chỉ 5, 10 hoặc 15 giây) và tuỳ chọn `chat_mode` (`Fast` mặc định hoặc `Pro`), `ratio` (`9:16`, `16:9`, `1:1`, `4:3`, `3:4`) hoặc `reference_images`. Ảnh tham chiếu nhận URL HTTP(S) công khai, Data URI Base64 (`data:image/png;base64,...`) hoặc Base64 thuần cho JPEG/PNG/WEBP; tối đa 25 MiB mỗi ảnh và tổng 100 MiB dữ liệu Base64 đã giải mã mỗi request. API trả về `id` và `status=queued` ngay khi nhận job.
-
-## Theo dõi và tạo hàng loạt
-
-Poll `GET /v1/videos/{task_id}` đến khi `status` là `completed` hoặc `failed`; video hoàn tất có `video_url`, job lỗi có `error` và `failure_code`. Gửi nhiều prompt trong một request bằng `POST /v1/videos/batches` (tối đa 100 prompt). Mỗi key chỉ đọc và retry được job thuộc về người dùng đã tạo key đó.
-
-Giới hạn sử dụng còn phụ thuộc vào số profile Seedance khả dụng, quota phía nhà cung cấp và giới hạn vận hành của Gateway.
+Tạo ảnh và video qua Muse.ai hoặc Google Flow. Lấy API key ở Cài đặt → API cá nhân trong MaiVideo Studio.
+Sử dụng `Authorization: Bearer YOUR_API_KEY` cho các endpoint công khai.
 
 ## Muse Image và Video
 
-Muse dùng các profile Chromium đã bật trong **Tài khoản Seedance**. Không truyền `account_email` để Gateway tự cân bằng từng job theo tải giữa các profile đã đăng nhập Muse; nếu cần, truyền `account_email` để ghim request vào một profile. Profile bị Muse từ chối video theo khu vực được loại riêng khỏi điều phối video; có thể bật lại trong **Tài khoản Seedance** sau khi quyền hoặc khu vực thay đổi, và profile vẫn dùng được cho tạo ảnh. Các endpoint `POST /v1/muse/images/generations` và `POST /v1/muse/videos/generations` nhận một trường chuỗi `prompt`, gồm cả khi nội dung prompt có xuống dòng, và tạo đúng một tác vụ. Các endpoint `POST /v1/muse/images/batches` và `POST /v1/muse/videos/batches` nhận mảng `prompts` từ 1 đến 100 phần tử; mỗi phần tử là một tác vụ và được cân bằng độc lập khi không ghim profile. Cả tạo ảnh và tạo video Muse đều chỉ cần `Authorization: Bearer <API_KEY>`, không cần `X-MaiVideo-Auth-Token` và không trừ credit MaiVideo. Video Muse hỗ trợ thời lượng 5, 10 hoặc 15 giây; mặc định là 10 giây. Poll `GET /v1/muse/jobs/{task_id}` hoặc `GET /v1/muse/batches/{batch_id}` bằng API key cá nhân. Kết quả `result_url` là đường dẫn tương đối trên API base URL.
+Muse dùng các profile Chromium đã bật trong **Tài khoản Muse và Flow**. Không truyền `account_email` để Gateway tự cân bằng từng job theo tải giữa các profile đã đăng nhập Muse; nếu cần, truyền `account_email` để ghim request vào một profile. Profile bị Muse từ chối video theo khu vực được loại riêng khỏi điều phối video; có thể bật lại trong **Tài khoản Muse và Flow** sau khi quyền hoặc khu vực thay đổi, và profile vẫn dùng được cho tạo ảnh. Các endpoint `POST /v1/muse/images/generations` và `POST /v1/muse/videos/generations` nhận một trường chuỗi `prompt`, gồm cả khi nội dung prompt có xuống dòng, và tạo đúng một tác vụ. Các endpoint `POST /v1/muse/images/batches` và `POST /v1/muse/videos/batches` nhận mảng `prompts` từ 1 đến 100 phần tử; mỗi phần tử là một tác vụ và được cân bằng độc lập khi không ghim profile. Cả tạo ảnh và tạo video Muse đều chỉ cần `Authorization: Bearer <API_KEY>`, không cần `X-MaiVideo-Auth-Token` và không trừ credit MaiVideo. Video Muse hỗ trợ thời lượng từ 5 đến 30 giây (5–30s); mặc định là 10 giây. Poll `GET /v1/muse/jobs/{task_id}` hoặc `GET /v1/muse/batches/{batch_id}` bằng API key cá nhân. Kết quả `result_url` là đường dẫn tương đối trên API base URL.
 
 Tác vụ chạy qua giao diện web Muse trong Chromium, không phải API chính thức của Meta. Tài khoản Muse cần được đăng nhập và có quyền tạo loại media tương ứng.
 
 ## Google Flow
 
 Google Flow dùng các profile đã bật và xác minh đăng nhập. Bỏ qua `account_email` để Gateway tự chọn profile khả dụng, hoặc truyền `account_email` để ghim profile.
-- `POST /v1/flow/images/generations` (model `flow-nano-banana-2-1`, `flow-nano-banana-pro`, `flow-nano-banana-2-lite`): chỉ cần `Authorization: Bearer <API_KEY>`, không cần `X-MaiVideo-Auth-Token` và không trừ credit MaiVideo.
-- `POST /v1/flow/videos/generations` (model `flow-omni-1.2-flash`, `duration` 5–15s, `resolution` `720p`, `reference_mode` `ingredients` hoặc `frames` gồm đúng 2 ảnh): chỉ cần `Authorization: Bearer <API_KEY>`, không cần `X-MaiVideo-Auth-Token` và không trừ credit MaiVideo.
-- Poll `GET /v1/flow/jobs/{task_id}` chỉ cần `Authorization: Bearer <API_KEY>`.
+- `POST /v1/flow/images/generations` (model `flow-nano-banana-3`, `flow-nano-banana-2-1`, `flow-nano-banana-2-lite`): chỉ cần `Authorization: Bearer <API_KEY>`, không cần `X-MaiVideo-Auth-Token` và không trừ credit MaiVideo. Mỗi profile chạy tối đa 5 tab Flow song song; các job vượt ngưỡng tự động xếp hàng đợi.
+- `POST /v1/flow/videos/generations` (model `flow-omni-1.2-flash`, `duration` 5–15s, `resolution` `720p`, `reference_mode` `ingredients` hoặc `frames` gồm đúng 2 ảnh): chỉ cần `Authorization: Bearer <API_KEY>`, không cần `X-MaiVideo-Auth-Token` và không trừ credit MaiVideo. Mỗi profile chạy tối đa 5 tab Flow song song; các job vượt ngưỡng tự động xếp hàng đợi.
+- Poll `GET /v1/flow/jobs/{task_id}`, huỷ `POST /v1/flow/jobs/{task_id}/cancel`, hoặc huỷ & xoá `DELETE /v1/flow/jobs/{task_id}` chỉ cần `Authorization: Bearer <API_KEY>`.
 """.strip(),
     openapi_tags=[
-        {"name": "Video", "description": "Tạo, theo dõi và retry video Seedance."},
+        {"name": "Video", "description": "Tra cứu video đã tạo trước đây."},
         {"name": "Muse", "description": "Tạo ảnh/video Muse qua profile Chromium đã kết nối, theo dõi batch và task."},
-        {"name": "Flow", "description": "Tạo ảnh/video Google Flow bằng API key cá nhân, theo dõi job theo chủ tài khoản."},
+        {"name": "Flow", "description": "Tạo ảnh/video Google Flow bằng API key cá nhân, theo dõi, huỷ và xoá job theo chủ tài khoản."},
         {"name": "System", "description": "Kiểm tra trạng thái Gateway."},
     ],
 )
@@ -241,6 +229,34 @@ def _custom_openapi():
 
 
 app.openapi = _custom_openapi
+app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+FAST_ADMIN_EXECUTOR = ThreadPoolExecutor(max_workers=config.FAST_EXECUTOR_WORKERS, thread_name_prefix="dola-fast")
+SLOW_IO_EXECUTOR = ThreadPoolExecutor(max_workers=config.SLOW_IO_EXECUTOR_WORKERS, thread_name_prefix="dola-slow-io")
+
+
+async def _run_fast(func, *args, **kwargs):
+    loop = asyncio.get_running_loop()
+    call = functools.partial(func, *args, **kwargs) if (args or kwargs) else func
+    return await loop.run_in_executor(FAST_ADMIN_EXECUTOR, call)
+
+
+async def _run_slow_io(func, *args, **kwargs):
+    loop = asyncio.get_running_loop()
+    call = functools.partial(func, *args, **kwargs) if (args or kwargs) else func
+    return await loop.run_in_executor(SLOW_IO_EXECUTOR, call)
+
+
+def _pool_account_by_name(name: str) -> dict | None:
+    getter = getattr(pool, "get_account", None)
+    if callable(getter):
+        account = getter(name)
+        if account is None or isinstance(account, dict):
+            return account
+    return next(
+        (item for item in pool.list_accounts() if str(item.get("name") or "") == name),
+        None,
+    )
 
 store = TaskStore(config.DB_PATH)
 pool = BrowserPool(max_concurrency=config.MAX_CONCURRENCY)
@@ -269,7 +285,7 @@ for legacy_block in _legacy_video_blocks:
 
 MUSE_DEFAULT_PROFILE_EMAIL = DEFAULT_MUSE_PROFILE_EMAIL
 MUSE_ALLOWED_RATIOS = {"9:16", "16:9", "1:1", "4:3", "3:4"}
-MUSE_ALLOWED_DURATIONS = {5, 10, 15}
+MUSE_ALLOWED_DURATIONS = set(range(5, 31))
 MUSE_BATCH_TASKS: dict[tuple[str, str], asyncio.Task] = {}
 MUSE_BATCH_RETRY_TASKS: dict[tuple[str, str], asyncio.Task] = {}
 MUSE_BATCH_CANCEL_WAKE_TASKS: dict[tuple[str, str], asyncio.Task] = {}
@@ -280,7 +296,7 @@ GATEWAY_DRAIN_MONITOR_TASK: asyncio.Task | None = None
 MUSE_PROMPT_RECOVERY_RETRY_SEC = 60
 MUSE_POLL_ONLY_MAX_ATTEMPTS = 3
 # Per-task deadline survives poll workers and Gateway restarts (started_at is durable).
-MUSE_RENDER_MAX_WAIT_SEC = 5 * 60
+MUSE_RENDER_MAX_WAIT_SEC = 10 * 60
 MUSE_CANCEL_WORKER_WAKE_SEC = 3
 MUSE_WORKER_CRASH_RETRY_BASE_SEC = 5
 MUSE_WORKER_CRASH_RETRY_MAX_SEC = 60
@@ -311,10 +327,11 @@ FLOW_VIDEO_STEP_DELAY_MAX_MS = max(
     int(os.getenv("FLOW_VIDEO_STEP_DELAY_MAX_MS", "5000")),
 )
 FLOW_POLL_INTERVAL_SEC = max(3, int(os.getenv("FLOW_POLL_INTERVAL_SEC", "5")))
+FLOW_VIDEO_POLL_TIMEOUT_SEC = 600
 FLOW_ALLOWED_MODELS = {
-    "flow-nano-banana-pro": "Nano Banana Pro",
-    "flow-nano-banana-2-lite": "Nano Banana 2 Lite",
+    "flow-nano-banana-3": "Nano Banana 3",
     "flow-nano-banana-2-1": "Nano Banana 2.1",
+    "flow-nano-banana-2-lite": "Nano Banana 2 Lite",
 }
 FLOW_ALLOWED_RATIOS = {"9:16", "16:9", "1:1", "4:3", "3:4"}
 FLOW_PROFILE_TASKS: dict[str, asyncio.Task] = {}
@@ -489,6 +506,7 @@ PROFILE_SYNC_TASKS: dict[str, asyncio.Task] = {}
 # held for the lifetime of the visible Chromium window so a render cannot
 # start using the same persistent profile while an operator is inspecting it.
 OPEN_PROFILE_SESSIONS: dict[str, dict] = {}
+FLOW_ACTIVE_PROFILE_SESSIONS: dict[str, dict] = {}
 OPEN_PROFILE_GUARD = asyncio.Lock()
 
 # A poll window uses a short-lived Chromium context. When Dola is still
@@ -601,7 +619,7 @@ async def _proxy_rotation_loop():
                     for proxy_id, active_count in pool._active_proxy_dispatches.items()
                     if active_count > 0
                 }
-            result = await asyncio.to_thread(
+            result = await _run_slow_io(
                 pool.proxy_manager.rotate_due_proxyfb,
                 active_proxy_ids,
             )
@@ -645,15 +663,10 @@ def _profile_sync_job_is_current(name: str, sync_id: str) -> bool:
 
 def _profile_sync_targets(name: str) -> tuple[str, ...]:
     """Return only the providers enabled for this profile's session sync."""
-    account = next(
-        (item for item in pool.list_accounts() if str(item.get("name") or "") == name),
-        None,
-    )
+    account = _pool_account_by_name(name)
     if account is None:
         return ()
     targets = []
-    if account.get("scheduling"):
-        targets.append("dola")
     if account.get("muse_enabled"):
         targets.append("muse")
     if account.get("flow_enabled"):
@@ -716,10 +729,7 @@ async def _run_profile_sync(
             }
             try:
                 async with ACCOUNT_LOGIN_SEMAPHORE:
-                    if target == "dola":
-                        # Keep Dola's page-based auth verification; never send a test chat.
-                        result = await pool.verify_account(name)
-                    elif target == "muse":
+                    if target == "muse":
                         result = await _verify_muse_profile_session(name)
                     else:
                         result = await _verify_flow_profile_session(name)
@@ -732,9 +742,7 @@ async def _run_profile_sync(
         results[target] = bool(result)
         if not result:
             errors[target] = last_error or (
-                "Dola chưa có session hợp lệ"
-                if target == "dola"
-                else "Muse chưa có session hợp lệ"
+                "Muse chưa có session hợp lệ"
                 if target == "muse"
                 else "Google Flow chưa đăng nhập hoặc chưa xác minh được"
             )
@@ -745,13 +753,12 @@ async def _run_profile_sync(
             flush=True,
         )
         return None
-    if "dola" in results:
-        session["verified_login_ok"] = results["dola"]
     finished_at = time.time()
     current_job = JOBS.get(name, {})
     if not _profile_sync_job_is_current(name, sync_id):
         return None
     succeeded = all(results.values())
+    session["verified_login_ok"] = succeeded
     summary = " · ".join(
         f"{target.upper()}: {'OK' if ok else errors.get(target, 'chưa xác minh')}"
         for target, ok in results.items()
@@ -760,7 +767,6 @@ async def _run_profile_sync(
         **current_job,
         "status": "success" if succeeded else "failed",
         "ok": succeeded,
-        "dola_ok": results.get("dola"),
         "muse_ok": results.get("muse"),
         "flow_ok": results.get("flow"),
         "targets": list(targets),
@@ -772,7 +778,7 @@ async def _run_profile_sync(
         f"[admin] Profile {name} closed; provider sync {summary or 'skipped'}",
         flush=True,
     )
-    return results.get("dola")
+    return succeeded
 
 
 def _start_profile_sync(name: str, session: dict) -> asyncio.Task | None:
@@ -780,7 +786,7 @@ def _start_profile_sync(name: str, session: dict) -> asyncio.Task | None:
     targets = _profile_sync_targets(name)
     if not targets:
         print(
-            f"[admin] Profile {name} close-sync skipped because Dola, Muse, and Flow are disabled",
+            f"[admin] Profile {name} close-sync skipped because Muse and Flow are disabled",
             flush=True,
         )
         session["verified_login_ok"] = None
@@ -822,7 +828,6 @@ async def _watch_open_profile(name: str, session: dict):
     """Detects a native Chromium close when Patchright emits no close event."""
     probe_failures = 0
     next_probe_at = 0.0
-    next_auth_check_at = 0.0
     try:
         while not session.get("cleaned"):
             await asyncio.sleep(1)
@@ -846,33 +851,7 @@ async def _watch_open_profile(name: str, session: dict):
                         timeout=4,
                     )
                     probe_failures = 0
-                # A user may finish the Dola OAuth flow inside this still-open
-                # profile. Check the live Dola tab periodically so a previous
-                # risk marker is cleared without requiring a close/reopen or a
-                # separate Verify click. Generic header "Log In" text is
-                # intentionally ignored by _page_has_logged_out_marker.
-                if now >= next_auth_check_at and "dola" in session.get("sync_targets", ()):
-                    next_auth_check_at = now + 5
-                    try:
-                        dola_page = next(
-                            (
-                                page for page in open_pages
-                                if "dola.com" in str(page.url or "")
-                            ),
-                            None,
-                        )
-                        if dola_page is not None and "from_logout" not in str(dola_page.url or ""):
-                            cookies = await context.cookies("https://www.dola.com")
-                            if has_dola_session(cookies) and not await _page_has_logged_out_marker(dola_page):
-                                pool.mark_session_verified(name)
-                                session["verified_login_ok"] = True
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:
-                        # Auth probing is best-effort while the operator is
-                        # navigating OAuth; a transient page change must not
-                        # be mistaken for a closed native profile.
-                        pass
+
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -951,17 +930,13 @@ async def _open_account_profile(
     target: str = "auto",
 ) -> dict:
     """Open a persisted profile at an enabled provider's landing page."""
-    if target not in {"auto", "dola", "muse", "flow", "blank"}:
-        raise ValueError("target phải là auto, dola, muse, flow hoặc blank")
-    sync_targets = _profile_sync_targets(name)
+    if target not in {"auto", "muse", "flow", "blank"}:
+        raise ValueError("target phải là auto, muse, flow hoặc blank")
+    sync_targets = await _run_fast(_profile_sync_targets, name)
     if target == "auto":
-        account = next(
-            (item for item in pool.list_accounts() if str(item.get("name") or "") == name),
-            {},
-        )
+        account = (await _run_fast(_pool_account_by_name, name)) or {}
         target = (
-            "dola" if "dola" in sync_targets
-            else "muse" if "muse" in sync_targets
+            "muse" if "muse" in sync_targets
             else "flow" if account.get("flow_enabled")
             else "blank"
         )
@@ -979,7 +954,7 @@ async def _open_account_profile(
                     "proxy_id": existing.get("proxy_id"),
                     "proxy_name": existing.get("proxy_name", "Global mặc định"),
                     "proxy_status": existing.get("proxy_status", "default"),
-                    "service_target": existing.get("service_target", "dola"),
+                    "service_target": existing.get("service_target", "blank"),
                     "dola_navigation_ok": existing.get("dola_navigation_ok", True),
                     "dola_navigation_error": existing.get("dola_navigation_error", ""),
                 }
@@ -1011,64 +986,20 @@ async def _open_account_profile(
         try:
             # ProxyFB activation and IP checks perform blocking I/O and may
             # wait up to 120 seconds. Keep the HTTP event loop responsive throughout.
-            proxy = await asyncio.to_thread(pool.proxy_for_account, name)
-            proxy_metadata = await asyncio.to_thread(pool.proxy_manager.account_public, name)
+            proxy = await _run_slow_io(pool.proxy_for_account, name)
+            proxy_metadata = await _run_fast(pool.proxy_manager.account_public, name)
             manager = await async_playwright().start()
-            # Manual profile windows use the configured extension as video
-            # workers. This keeps every persisted profile consistent when an
-            # operator opens it from /tai-khoan-seedance and inspects the
-            # configured 15s/unwatermarked capability for that profile.
             extension_loaded = False
             context = await launch_account_context(
                 manager,
                 name,
                 headless=False,
-                use_extension=True,
+                use_extension=False,
                 hide_window=False,
                 proxy=proxy,
             )
-            extension_loaded = True
             page = context.pages[0] if context.pages else await context.new_page()
-            if target == "dola":
-                dola_navigation_ok = False
-                try:
-                    await page.goto(
-                        "https://www.dola.com/chat",
-                        timeout=config.OPEN_PROFILE_NAV_TIMEOUT_SEC * 1000,
-                        wait_until="domcontentloaded",
-                    )
-                    if _extension_requires_legacy_handshake():
-                        await _wait_for_extension_ready(page)
-                        await _reload_before_submit(page)
-                        await _wait_for_extension_ready(page)
-                    await page.wait_for_timeout(2500)
-                    dola_navigation_ok = True
-                except Exception as exc:
-                    try:
-                        open_pages = [item for item in context.pages if not item.is_closed()]
-                    except Exception:
-                        open_pages = []
-                    if not open_pages:
-                        raise
-                    dola_navigation_error = f"{type(exc).__name__}: {str(exc)[:240]}"
-                    service_navigation_error = dola_navigation_error
-                    print(
-                        f"[admin] Profile {name} opened, but Dola navigation did not complete: "
-                        f"{dola_navigation_error}",
-                        flush=True,
-                    )
-                try:
-                    # A Dola landing page can refresh stale session metadata only
-                    # when Dola is an enabled target for this profile.
-                    cookies = await context.cookies("https://www.dola.com")
-                    if has_dola_session(cookies):
-                        if await _page_has_logged_out_marker(page):
-                            pool.set_login_status(name, True)
-                        else:
-                            pool.mark_session_verified(name)
-                except Exception:
-                    pass
-            elif target == "muse":
+            if target == "muse":
                 try:
                     await page.goto(
                         "https://muse.ai/",
@@ -1532,9 +1463,11 @@ class MuseBatchRequest(BaseModel):
     media_type: str = Field(..., pattern="^(image|video)$")
     prompts: list[str] = Field(..., min_length=1, max_length=100)
     account_email: str | None = Field(default=None, min_length=3, max_length=320)
-    duration: Literal[5, 10, 15] | None = Field(
+    duration: int | None = Field(
         default=None,
-        description="Muse video duration in seconds: 5, 10 or 15. Defaults to 10.",
+        ge=5,
+        le=30,
+        description="Muse video duration in seconds: 5 to 30. Defaults to 10.",
     )
     ratio: str = Field(
         default="9:16",
@@ -1559,9 +1492,11 @@ class MuseGenerationRequest(BaseModel):
     media_type: str = Field(..., pattern="^(image|video)$")
     prompt: str = Field(..., min_length=1, max_length=config.MAX_PROMPT_CHARS)
     account_email: str | None = Field(default=None, min_length=3, max_length=320)
-    duration: Literal[5, 10, 15] | None = Field(
+    duration: int | None = Field(
         default=None,
-        description="Muse video duration in seconds: 5, 10 or 15. Defaults to 10.",
+        ge=5,
+        le=30,
+        description="Muse video duration in seconds: 5 to 30. Defaults to 10.",
     )
     ratio: str = Field(
         default="9:16",
@@ -1598,9 +1533,11 @@ class MuseCreditSettlementRequest(BaseModel):
 class MuseApiGenerationRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=config.MAX_PROMPT_CHARS)
     account_email: str | None = Field(default=None, min_length=3, max_length=320)
-    duration: Literal[5, 10, 15] | None = Field(
+    duration: int | None = Field(
         default=None,
-        description="Muse video duration in seconds: 5, 10 or 15. Defaults to 10.",
+        ge=5,
+        le=30,
+        description="Muse video duration in seconds: 5 to 30. Defaults to 10.",
     )
     ratio: str = Field(
         default="9:16",
@@ -1630,9 +1567,11 @@ class MuseApiGenerationRequest(BaseModel):
 class MuseApiBatchRequest(BaseModel):
     prompts: list[str] = Field(..., min_length=1, max_length=100)
     account_email: str | None = Field(default=None, min_length=3, max_length=320)
-    duration: Literal[5, 10, 15] | None = Field(
+    duration: int | None = Field(
         default=None,
-        description="Muse video duration in seconds: 5, 10 or 15. Defaults to 10.",
+        ge=5,
+        le=30,
+        description="Muse video duration in seconds: 5 to 30. Defaults to 10.",
     )
     ratio: str = Field(
         default="9:16",
@@ -1683,10 +1622,10 @@ class FlowProfileInspectRequest(BaseModel):
 class PublicFlowImageGenerationRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=config.MAX_PROMPT_CHARS)
     model: Literal[
-        "flow-nano-banana-pro",
-        "flow-nano-banana-2-lite",
+        "flow-nano-banana-3",
         "flow-nano-banana-2-1",
-    ] = "flow-nano-banana-2-1"
+        "flow-nano-banana-2-lite",
+    ] = "flow-nano-banana-3"
     ratio: str = Field(default="16:9", pattern="^(9:16|16:9|1:1|4:3|3:4)$")
     account_email: str | None = Field(default=None, min_length=3, max_length=320)
     reference_images: list[str] = Field(
@@ -1737,6 +1676,7 @@ class FlowImageCreditSettlementRequest(BaseModel):
 
 class MuseBulkLoginRequest(BaseModel):
     names: list[str] = Field(..., min_length=1, max_length=MAX_TEST_ITEMS)
+    pickup_urls: dict[str, str] = Field(default_factory=dict)
 
 
 class TaskRetryRequest(BaseModel):
@@ -1819,7 +1759,7 @@ def _validate_video_config(client: dict, model, prompt, duration, size=None, rat
     if duration_value not in SUPPORTED_DURATIONS:
         raise HTTPException(422, "Currently supports durations of 5s, 10s, and 15s")
 
-    model_value = str(model or "seedance-2.5").strip()
+    model_value = str(model or "seedance-2.0").strip()
     model_key = model_value.lower().replace("-", "_")
     if model_key not in ENABLED_MODEL_KEYS:
         raise HTTPException(422, "Chỉ hỗ trợ Seedance 2.0 hoặc Seedance 2.5")
@@ -1830,7 +1770,8 @@ def _validate_video_config(client: dict, model, prompt, duration, size=None, rat
     if resolved_ratio and resolved_ratio not in {"9:16", "16:9", "1:1", "4:3", "3:4"}:
         raise HTTPException(422, "Invalid aspect ratio")
     resolved_ratio = resolved_ratio or "16:9"
-    prompt_value = pro_video_prompt(prompt_value, resolved_ratio, duration_value, config.MAX_PROMPT_CHARS)
+    clean_prompt = strip_generated_video_envelope(prompt_value) or prompt_value
+    prompt_value = video_prompt(clean_prompt, config.MAX_PROMPT_CHARS)
     return model_value, prompt_value, resolved_ratio, duration_value
 
 
@@ -1871,6 +1812,38 @@ def _dola_chat_url(conversation_id) -> str | None:
 
 async def _open_queue_job_page(account_name: str, provider: str, task_id: str, destination: str) -> dict:
     """Open one job URL in a dedicated tab inside the profile that created it."""
+    page_key = f"{provider}:{task_id}"
+    worker_session = None
+    worker_page = None
+    if provider == "flow":
+        async with OPEN_PROFILE_GUARD:
+            candidate = FLOW_ACTIVE_PROFILE_SESSIONS.get(account_name)
+            if candidate is not None and not candidate.get("closing"):
+                worker_session = candidate
+                worker_session["keep_open_for_inspection"] = True
+                pages_by_job = worker_session.setdefault("queue_job_pages", {})
+                worker_page = pages_by_job.get(page_key)
+                if worker_page is None or worker_page.is_closed():
+                    worker_page = await worker_session["context"].new_page()
+                    pages_by_job[page_key] = worker_page
+
+    if worker_session is not None and worker_page is not None:
+        await worker_page.goto(destination, wait_until="domcontentloaded", timeout=90000)
+        await worker_page.wait_for_timeout(800)
+        try:
+            await _restore_visible_window(worker_session["context"], page=worker_page)
+        except Exception:
+            pass
+        await worker_page.bring_to_front()
+        return {
+            "ok": True,
+            "provider": provider,
+            "profile": account_name,
+            "url": str(worker_page.url or destination),
+            "already_open": True,
+            "shared_worker_window": True,
+        }
+
     await _open_account_profile(account_name, allow_job_id=task_id, target=provider)
     session = OPEN_PROFILE_SESSIONS.get(account_name)
     if session is None or session.get("cleaned"):
@@ -1878,13 +1851,16 @@ async def _open_queue_job_page(account_name: str, provider: str, task_id: str, d
 
     context = session["context"]
     pages_by_job = session.setdefault("queue_job_pages", {})
-    page_key = f"{provider}:{task_id}"
     page = pages_by_job.get(page_key)
     if page is None or page.is_closed():
         page = await context.new_page()
         pages_by_job[page_key] = page
     await page.goto(destination, wait_until="domcontentloaded", timeout=90000)
     await page.wait_for_timeout(800)
+    try:
+        await _restore_visible_window(context, page=page)
+    except Exception:
+        pass
     await page.bring_to_front()
     return {
         "ok": True,
@@ -1949,7 +1925,13 @@ async def admin_open_render_queue_job_chat(
         except FileNotFoundError as exc:
             raise HTTPException(404, str(exc)) from exc
         except RuntimeError as exc:
-            raise HTTPException(409, str(exc)) from exc
+            message = str(exc)
+            if "account profile is busy" in message:
+                message = (
+                    f"Profile {account_name} đang bận tác vụ khác; vui lòng chờ tác vụ hiện tại "
+                    "hoàn tất hoặc copy link chat để kiểm tra sau."
+                )
+            raise HTTPException(409, message) from exc
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         except Exception as exc:
@@ -1963,33 +1945,50 @@ async def admin_open_render_queue_job_chat(
         )
         if not row or row.get("media_type") != "video":
             raise HTTPException(404, "Không tìm thấy video Flow.")
-        account_email = str(row.get("account_email") or row.get("account") or "").strip()
-        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", account_email):
-            raise HTTPException(409, "Job Flow chưa lưu email profile đã tạo video.")
+        account_name = str(row.get("account") or "").strip()
+        account_email = str(row.get("account_email") or "").strip()
+        if not account_name and not account_email:
+            raise HTTPException(409, "Job Flow chưa lưu thông tin profile đã tạo video.")
+        accounts = pool.list_accounts()
         profile = next(
             (
-                item for item in pool.list_accounts()
-                if any(
-                    str(item.get(key) or "").strip().casefold() == account_email.casefold()
-                    for key in ("google_email", "email", "name")
-                )
+                item for item in accounts
+                if account_name and str(item.get("name") or "").strip() == account_name
             ),
             None,
         )
+        if profile is None and account_email:
+            profile = next(
+                (
+                    item for item in accounts
+                    if any(
+                        str(item.get(key) or "").strip().casefold() == account_email.casefold()
+                        for key in ("google_email", "email", "name")
+                    )
+                ),
+                None,
+            )
         if profile is None:
-            raise HTTPException(404, f"Không tìm thấy profile đã tạo video Flow cho {account_email}.")
+            raise HTTPException(404, f"Không tìm thấy profile đã tạo video Flow cho {account_email or account_name}.")
+        resolved_profile_name = str(profile.get("name") or account_name).strip()
         project_id = str(row.get("project_id") or "").strip()
         if not re.fullmatch(r"[A-Za-z0-9_-]{6,100}", project_id):
             raise HTTPException(409, "Job Flow chưa lưu mã project hợp lệ.")
         project_url = f"https://flow.google.com/project/{project_id}"
         try:
             return await _open_queue_job_page(
-                str(profile.get("name") or ""), "flow", task_id, project_url
+                resolved_profile_name, "flow", task_id, project_url
             )
         except FileNotFoundError as exc:
             raise HTTPException(404, str(exc)) from exc
         except RuntimeError as exc:
-            raise HTTPException(409, str(exc)) from exc
+            message = str(exc)
+            if "account profile is busy" in message:
+                message = (
+                    f"Profile {resolved_profile_name} đang bận tác vụ khác; vui lòng chờ tác vụ hiện tại "
+                    "hoàn tất hoặc copy link chat để kiểm tra sau."
+                )
+            raise HTTPException(409, message) from exc
         except Exception as exc:
             raise HTTPException(503, f"Không mở được project Flow trong profile đã tạo job: {str(exc)[:240]}") from exc
 
@@ -2007,7 +2006,13 @@ async def admin_open_render_queue_job_chat(
     except FileNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
     except RuntimeError as exc:
-        raise HTTPException(409, str(exc)) from exc
+        message = str(exc)
+        if "account profile is busy" in message:
+            message = (
+                f"Profile {account_name} đang bận tác vụ khác; vui lòng chờ tác vụ hiện tại "
+                "hoàn tất hoặc copy link chat để kiểm tra sau."
+            )
+        raise HTTPException(409, message) from exc
     except Exception as exc:
         raise HTTPException(503, f"Không mở được chat Dola trong profile đã tạo job: {str(exc)[:240]}") from exc
 
@@ -5013,8 +5018,10 @@ async def resume_incomplete_tasks():
             continue
         render_pool.reserve_for_poll(row.get("account"))
         recovery_items.append(("resume", row))
+    # Old Seedance results remain readable, but no new submissions are dispatched.
     for row in store.recoverable_queued_tasks():
-        recovery_items.append(("submit", row))
+        store.update(row["id"], status="failed", failure_code="PROVIDER_RETIRED",
+                     error="Đã ngừng tạo video Seedance Dola.", finished_at=time.time())
     if recovery_items:
         STARTUP_RECOVERY_TASK = asyncio.create_task(
             _start_recovered_tasks(recovery_items)
@@ -5059,17 +5066,12 @@ async def resume_incomplete_tasks():
     for account_name in flow_accounts_to_schedule:
         if account_name and flow_batch_store.has_pending_for_account(account_name):
             _schedule_flow_profile(account_name)
-    if (
-        RISK_RECOVERY_TASK is None or RISK_RECOVERY_TASK.done()
-    ):
-        RISK_RECOVERY_TASK = asyncio.create_task(_risk_control_recovery_loop())
     if PROXY_ROTATION_TASK is None or PROXY_ROTATION_TASK.done():
         PROXY_ROTATION_TASK = asyncio.create_task(_proxy_rotation_loop())
     if GATEWAY_DRAINING:
         _ensure_gateway_drain_monitor()
 
 
-@app.post("/v1/videos/generations", response_model=TaskResponse, tags=["Video"])
 async def create_video(
     req: VideoGenRequest,
     authorization: str | None = Header(default=None),
@@ -5154,7 +5156,6 @@ async def create_video(
     )
 
 
-@app.post("/v1/videos/batches", tags=["Video"])
 async def create_video_batch(
     req: VideoBatchRequest,
     authorization: str | None = Header(default=None),
@@ -5308,7 +5309,6 @@ async def get_video_statuses(
     return {"tasks": rows}
 
 
-@app.post("/api/admin/tasks/{task_id}/confirm-duration")
 async def confirm_task_duration(task_id: str, x_admin_key: str | None = Header(default=None)):
     """Resume the same rejected conversation for one duration clarification."""
     _admin_auth(x_admin_key)
@@ -5340,7 +5340,6 @@ async def confirm_task_duration(task_id: str, x_admin_key: str | None = Header(d
     return {"id": task_id, "status": "processing", "conversation_id": row["conversation_id"]}
 
 
-@app.post("/v1/videos/{task_id}/retry", response_model=TaskResponse, tags=["Video"])
 async def retry_video(
     task_id: str,
     req: TaskRetryRequest | None = None,
@@ -5528,10 +5527,9 @@ async def retry_video(
     # Historical tasks may already contain the generated Pro envelope. Build
     # one canonical envelope before persisting the retry so the queue row,
     # retry response, and next browser submission all use the same prompt.
-    retry_prompt = pro_video_prompt(
-        retry_source_prompt,
-        retry_ratio,
-        duration,
+    retry_clean_prompt = strip_generated_video_envelope(retry_source_prompt) or retry_source_prompt
+    retry_prompt = video_prompt(
+        retry_clean_prompt,
         config.MAX_PROMPT_CHARS,
     )
     reference_image_mode = _normalize_reference_image_mode(
@@ -5620,9 +5618,14 @@ async def health_live():
 @app.get("/health/ready")
 async def health_ready():
     """Launcher probe kept independent from the heavy admin health payload."""
+    def ready_snapshot():
+        counts = _pending_task_counts()
+        counts["account_count"] = len(pool.list_account_names())
+        return counts
+
     try:
         pending_counts = await asyncio.wait_for(
-            asyncio.to_thread(_pending_task_counts),
+            _run_fast(ready_snapshot),
             timeout=1.5,
         )
     except asyncio.TimeoutError as exc:
@@ -5666,7 +5669,7 @@ async def health():
     # The dashboard health payload includes synchronous filesystem/SQLite
     # work for every profile. Keep it off the Uvicorn event loop so a status
     # refresh cannot block batch admission or task polling.
-    return await asyncio.to_thread(_health_details)
+    return await _run_fast(_health_details)
 
 
 # ===== Admin Dashboard API =====
@@ -5721,7 +5724,7 @@ class ProxyFBCreate(BaseModel):
     name: str = "ProxyFB rotating"
     api_key: str
     location_id: str = ""
-    force_change: bool = True
+    force_change: bool = False
 
 
 class ProxyFBBulkImport(BaseModel):
@@ -5742,6 +5745,9 @@ class AccountProxyDistribution(BaseModel):
     proxy_ids: list[str] = Field(default_factory=list)
     active_only: bool = False
     unauthenticated_only: bool = False
+    exclude_flow_muse: bool = False
+    muse_only: bool = False
+    flow_only: bool = False
 
 
 class AccountAdd(BaseModel):
@@ -5753,7 +5759,7 @@ class AccountAdd(BaseModel):
 
 class AccountManualProfile(BaseModel):
     identifier: str = Field(..., min_length=1, max_length=255)
-    purpose: Literal["dola", "muse", "flow", "both"] = "dola"
+    purpose: Literal["muse", "flow"] = "muse"
 
 
 class AccountRelogin(BaseModel):
@@ -5803,7 +5809,7 @@ class KeyPatch(BaseModel):
 
 
 class UserApiKeyCreate(BaseModel):
-    name: str = Field("Seedance API", min_length=1, max_length=64)
+    name: str = Field("Muse & Flow API", min_length=1, max_length=64)
 
 
 @app.get("/api/tasks")
@@ -5816,7 +5822,10 @@ async def client_tasks(
     owner_id = _normalize_owner_id(x_dola_owner, required=True)
     page_limit = min(max(limit, 1), 500)
     page_offset = max(offset, 0)
-    tasks = store.recent_queue_tasks(page_limit, owner_id=owner_id, offset=page_offset)
+    tasks = [
+        {**row, "chat_url": _dola_chat_url(row.get("conversation_id"))}
+        for row in store.recent_queue_tasks(page_limit, owner_id=owner_id, offset=page_offset)
+    ]
     total = store.count_tasks(owner_id=owner_id)
     return {
         "tasks": tasks,
@@ -5836,19 +5845,39 @@ async def admin_login(body: AdminLogin):
     raise HTTPException(401, "wrong admin key")
 
 
+def _open_profiles_snapshot() -> dict[str, dict]:
+    return {
+        name: {
+            "opened_at": session["opened_at"],
+            "extension_loaded": session["extension_loaded"],
+        }
+        for name, session in OPEN_PROFILE_SESSIONS.items()
+        if not session.get("cleaned")
+    }
+
+
 @app.get("/api/admin/accounts")
-async def admin_accounts(x_admin_key: str | None = Header(default=None)):
+async def admin_accounts(
+    include_jobs: bool = False,
+    x_admin_key: str | None = Header(default=None),
+):
     _admin_auth(x_admin_key)
+
     def account_snapshot():
         accounts = pool.list_accounts()
+        saved_creds = credential_store.saved_names()
         for account in accounts:
-            account["credentials_saved"] = credential_store.has(account["name"])
+            account["credentials_saved"] = account["name"] in saved_creds
         return {"accounts": accounts}
 
     # list_accounts reads profile identity files and SQLite metadata for every
     # Chromium profile. Keep this dashboard endpoint off Uvicorn's event loop
     # so account refreshes cannot stall Muse workers, health checks, or polls.
-    return await asyncio.to_thread(account_snapshot)
+    payload = await _run_fast(account_snapshot)
+    if include_jobs:
+        payload["jobs"] = JOBS
+        payload["open_profiles"] = _open_profiles_snapshot()
+    return payload
 
 
 @app.post("/api/admin/accounts/manual", status_code=201)
@@ -5862,12 +5891,13 @@ async def admin_account_create_manual_profile(
     email = ""
     if "@" in identifier:
         if not re.match(r"^\S+@\S+\.\S+$", identifier):
-            raise HTTPException(422, "Email Google không hợp lệ.")
+            raise HTTPException(422, "Email không hợp lệ.")
         email = identifier
         name = _generated_profile_name(email)
+        accounts_list = await _run_fast(pool.list_accounts)
         duplicate = next(
             (
-                account for account in pool.list_accounts()
+                account for account in accounts_list
                 if str(account.get("email") or "").strip().lower() == email.lower()
             ),
             None,
@@ -5883,11 +5913,12 @@ async def admin_account_create_manual_profile(
             "Tên profile chỉ được dùng chữ cái không dấu, số, dấu gạch ngang hoặc gạch dưới (tối đa 32 ký tự).",
         )
     try:
-        pool.create_manual_profile(
+        await _run_fast(
+            pool.create_manual_profile,
             name,
             email,
-            dola_enabled=body.purpose in {"dola", "both"},
-            muse_enabled=body.purpose in {"muse", "both"},
+            dola_enabled=False,
+            muse_enabled=body.purpose == "muse",
             flow_enabled=body.purpose == "flow",
         )
     except FileExistsError as exc:
@@ -5910,8 +5941,8 @@ async def admin_account_create_manual_profile(
 async def admin_proxies(x_admin_key: str | None = Header(default=None)):
     """Return managed proxy metadata without exposing credentials."""
     _admin_auth(x_admin_key)
-    manager = pool.proxy_manager
-    return {"proxies": manager.list_public(), "summary": manager.summary()}
+    proxies, summary = await _run_fast(pool.proxy_manager.list_public_with_summary)
+    return {"proxies": proxies, "summary": summary}
 
 
 @app.post("/api/admin/proxies/bulk")
@@ -5937,7 +5968,7 @@ async def admin_proxyfb_create(body: ProxyFBCreate,
     """Create one managed proxy from a ProxyFB API key and location."""
     _admin_auth(x_admin_key)
     try:
-        action, proxy = await asyncio.to_thread(
+        action, proxy = await _run_slow_io(
             pool.proxy_manager.create_proxyfb,
             name=body.name,
             api_key=body.api_key,
@@ -5996,7 +6027,7 @@ async def admin_proxies_bulk_rotate(body: ProxyBulkAction,
     """Request new IPs for selected or all enabled ProxyFB API profiles."""
     _admin_auth(x_admin_key)
     try:
-        result = await asyncio.to_thread(
+        result = await _run_slow_io(
             pool.proxy_manager.rotate_proxyfb_many,
             body.ids,
             all_enabled=body.all,
@@ -6034,7 +6065,7 @@ async def admin_proxy_rotate(proxy_id: str,
     """Ask ProxyFB for a new IP for one API-backed profile."""
     _admin_auth(x_admin_key)
     try:
-        proxy = await asyncio.to_thread(pool.proxy_manager.rotate_proxyfb, proxy_id)
+        proxy = await _run_slow_io(pool.proxy_manager.rotate_proxyfb, proxy_id)
     except (ProxyFBError, ProxyValidationError, ValueError) as exc:
         raise HTTPException(422, str(exc)) from exc
     return {"ok": True, "proxy": proxy}
@@ -6085,19 +6116,24 @@ async def admin_accounts_bulk_proxy(body: AccountBulkProxy,
                                      x_admin_key: str | None = Header(default=None)):
     """Assign one proxy (or clear it) for several selected local profiles."""
     _admin_auth(x_admin_key)
-    existing = {item["name"] for item in pool.list_accounts()}
     names = list(dict.fromkeys(str(name).strip() for name in body.names if str(name).strip()))
     if not names:
         raise HTTPException(422, "Hãy chọn ít nhất một profile.")
-    results = []
-    for name in names:
-        if name not in existing:
-            results.append({"name": name, "ok": False, "error": "Không tìm thấy profile."})
-            continue
-        try:
-            results.append({"name": name, "ok": True, **pool.set_proxy(name, body.proxy_id)})
-        except (KeyError, ValueError) as exc:
-            results.append({"name": name, "ok": False, "error": str(exc)})
+
+    def apply_bulk_proxy():
+        existing = set(pool.list_account_names())
+        results = []
+        for name in names:
+            if name not in existing:
+                results.append({"name": name, "ok": False, "error": "Không tìm thấy profile."})
+                continue
+            try:
+                results.append({"name": name, "ok": True, **pool.set_proxy(name, body.proxy_id)})
+            except (KeyError, ValueError) as exc:
+                results.append({"name": name, "ok": False, "error": str(exc)})
+        return results
+
+    results = await _run_fast(apply_bulk_proxy)
     return {
         "ok": any(item["ok"] for item in results),
         "results": results,
@@ -6113,15 +6149,20 @@ async def admin_accounts_distribute_proxy(body: AccountProxyDistribution,
 
     With ``active_only``, only logged-in profiles currently eligible for
     dispatch are included. With ``unauthenticated_only``, only profiles
-    without a confirmed Dola login are included. Filtering is done against a
+    without a confirmed Dola login are included. With ``exclude_flow_muse``,
+    profiles enabled for either provider are omitted. Filtering is done against a
     fresh Gateway snapshot so stale UI account state cannot select another
     group of profiles.
     """
     _admin_auth(x_admin_key)
+    if (body.muse_only or body.flow_only) and sum((
+        body.muse_only, body.flow_only, body.active_only, body.unauthenticated_only, body.exclude_flow_muse,
+    )) > 1:
+        raise HTTPException(422, "Chỉ chọn một nhóm profile để chia proxy.")
     if body.active_only and body.unauthenticated_only:
         raise HTTPException(422, "Chỉ chọn một nhóm profile để chia proxy.")
     accounts = [
-        item for item in pool.list_accounts()
+        item for item in await _run_fast(pool.list_accounts)
         if str(item.get("name") or "").strip()
     ]
     all_names = [str(item["name"]) for item in accounts]
@@ -6138,6 +6179,17 @@ async def admin_accounts_distribute_proxy(body: AccountProxyDistribution,
         )
 
     requested_count = len(names)
+    if body.muse_only or body.flow_only:
+        provider = "Muse" if body.muse_only else "Flow"
+        eligible = {
+            item["name"] for item in accounts
+            if (item.get("muse_enabled") if body.muse_only else item.get("flow_enabled")) is True
+            and not item.get("busy") and item["name"] not in OPEN_PROFILE_SESSIONS
+            and not _login_job_is_active(item["name"])
+        }
+        names = [name for name in names if name in eligible]
+        if not names:
+            raise HTTPException(422, f"Không có profile {provider} đang rảnh để chia proxy.")
     if body.active_only:
         active_names = {
             str(item["name"])
@@ -6168,8 +6220,18 @@ async def admin_accounts_distribute_proxy(body: AccountProxyDistribution,
                 422,
                 "Không có profile chưa đăng nhập và đang rảnh để chia proxy.",
             )
+    if body.exclude_flow_muse:
+        no_flow_muse_names = {
+            str(item["name"])
+            for item in accounts
+            if item.get("flow_enabled") is not True
+            and item.get("muse_enabled") is not True
+        }
+        names = [name for name in names if name in no_flow_muse_names]
+        if not names:
+            raise HTTPException(422, "Không có profile nào đang tắt cả Flow và Muse để chia proxy.")
     try:
-        result = pool.proxy_manager.assign_evenly(names, body.proxy_ids)
+        result = await _run_fast(pool.proxy_manager.assign_evenly, names, body.proxy_ids)
         result.update({
             "requested_accounts": requested_count,
             "skipped_profiles": requested_count - len(names),
@@ -6177,6 +6239,9 @@ async def admin_accounts_distribute_proxy(body: AccountProxyDistribution,
             "skipped_unauthenticated": requested_count - len(names),
             "active_only": body.active_only,
             "unauthenticated_only": body.unauthenticated_only,
+            "exclude_flow_muse": body.exclude_flow_muse,
+            "muse_only": body.muse_only,
+            "flow_only": body.flow_only,
         })
         return result
     except (KeyError, ProxyValidationError, ValueError) as exc:
@@ -6199,7 +6264,7 @@ async def admin_accounts_bulk_delete(body: AccountBulkDelete,
     if not names:
         raise HTTPException(422, "Hãy chọn ít nhất một tài khoản")
 
-    existing_accounts = {account["name"]: account for account in pool.list_accounts()}
+    existing_accounts = {account["name"]: account for account in await _run_fast(pool.list_accounts)}
     existing = set(existing_accounts)
     deleted = []
     failed = []
@@ -6221,8 +6286,8 @@ async def admin_accounts_bulk_delete(body: AccountBulkDelete,
             # Remove the encrypted credential before deleting the profile so
             # a failed profile removal can never leave a reusable secret
             # behind for an account that is no longer visible.
-            credential_store.delete(name)
-            pool.delete_account(name)
+            await _run_slow_io(credential_store.delete, name)
+            await _run_slow_io(pool.delete_account, name)
             JOBS.pop(name, None)
             deleted.append(name)
         except CredentialStoreError:
@@ -6238,7 +6303,6 @@ async def admin_accounts_bulk_delete(body: AccountBulkDelete,
     }
 
 
-@app.post("/api/admin/accounts/bulk-login", status_code=202)
 async def admin_accounts_bulk_login(body: AccountBulkLogin,
                                     x_admin_key: str | None = Header(default=None)):
     """Adds/relogs profiles and saves their credentials in the encrypted vault.
@@ -6249,7 +6313,7 @@ async def admin_accounts_bulk_login(body: AccountBulkLogin,
     """
     _admin_auth(x_admin_key)
 
-    existing_accounts = {account["name"]: account for account in pool.list_accounts()}
+    existing_accounts = {account["name"]: account for account in await _run_fast(pool.list_accounts)}
     existing_by_email = {
         account["email"].strip().lower(): account
         for account in existing_accounts.values()
@@ -6257,6 +6321,7 @@ async def admin_accounts_bulk_login(body: AccountBulkLogin,
     }
     results = []
     seen_emails = set()
+    pending_entries = []
 
     for item in body.accounts:
         email = item.email.strip()
@@ -6302,9 +6367,37 @@ async def admin_accounts_bulk_login(body: AccountBulkLogin,
             results.append({"name": name, "email": email, "status": "failed", "error": error})
             continue
 
+        pending_entries.append({
+            "name": name,
+            "email": email,
+            "password": password,
+            "totp": totp_secret,
+            "current": current,
+            "credentials_only": credentials_only,
+        })
+
+    bulk_saved = False
+    if pending_entries:
+        try:
+            await _run_slow_io(
+                credential_store.save_many,
+                [(e["name"], e["email"], e["password"], e["totp"]) for e in pending_entries],
+            )
+            bulk_saved = True
+        except Exception:
+            bulk_saved = False
+
+    for entry in pending_entries:
+        name = entry["name"]
+        email = entry["email"]
+        password = entry["password"]
+        totp_secret = entry["totp"]
+        current = entry["current"]
+        credentials_only = entry["credentials_only"]
         staged_profile_dir = None
         try:
-            credential_store.save(name, email, password, totp_secret)
+            if not bulk_saved:
+                await _run_slow_io(credential_store.save, name, email, password, totp_secret)
             if credentials_only:
                 results.append({
                     "name": name,
@@ -6318,11 +6411,15 @@ async def admin_accounts_bulk_login(body: AccountBulkLogin,
             if current is not None:
                 # Keep the existing session recoverable until the new OAuth
                 # flow completes successfully.
-                pool.accounts_dir.mkdir(parents=True, exist_ok=True)
-                staged_profile_dir = Path(tempfile.mkdtemp(
-                    prefix=f".relogin-{name}-", dir=pool.accounts_dir
-                ))
-                pool.set_scheduling(name, False)
+                def prepare_relogin_stage(profile_name=name):
+                    pool.accounts_dir.mkdir(parents=True, exist_ok=True)
+                    stage = Path(tempfile.mkdtemp(
+                        prefix=f".relogin-{profile_name}-", dir=pool.accounts_dir
+                    ))
+                    pool.set_scheduling(profile_name, False)
+                    return stage
+
+                staged_profile_dir = await _run_fast(prepare_relogin_stage)
 
             job_kind = "relogin" if current is not None else "add"
             login_job = _new_login_job(job_kind)
@@ -6347,7 +6444,7 @@ async def admin_accounts_bulk_login(body: AccountBulkLogin,
             })
         except Exception as exc:
             if staged_profile_dir is not None and staged_profile_dir.exists():
-                shutil.rmtree(staged_profile_dir, ignore_errors=True)
+                await _run_slow_io(shutil.rmtree, staged_profile_dir, True)
             results.append({
                 "name": name,
                 "email": email,
@@ -6369,7 +6466,6 @@ async def admin_accounts_bulk_login(body: AccountBulkLogin,
     }
 
 
-@app.post("/api/admin/accounts/bulk-relogin", status_code=202)
 async def admin_accounts_bulk_relogin(body: AccountBulkRelogin,
                                       x_admin_key: str | None = Header(default=None)):
     """Queues relogin jobs for selected inactive profiles.
@@ -6386,7 +6482,7 @@ async def admin_accounts_bulk_relogin(body: AccountBulkRelogin,
     if relogin_mode not in {"saved-credentials", "gmail-session"}:
         raise HTTPException(422, "mode phải là saved-credentials hoặc gmail-session")
 
-    existing_accounts = {account["name"]: account for account in pool.list_accounts()}
+    existing_accounts = {account["name"]: account for account in await _run_fast(pool.list_accounts)}
     results = []
     seen_names = set()
     names = []
@@ -6396,13 +6492,28 @@ async def admin_accounts_bulk_relogin(body: AccountBulkRelogin,
             seen_names.add(name)
             names.append(name)
 
+    credentials_by_name = {}
+    if relogin_mode == "saved-credentials":
+        def load_credentials():
+            loaded = {}
+            for profile_name in names:
+                if profile_name not in existing_accounts:
+                    loaded[profile_name] = (None, None)
+                    continue
+                try:
+                    loaded[profile_name] = (credential_store.get(profile_name), None)
+                except CredentialStoreError as exc:
+                    loaded[profile_name] = (None, exc)
+            return loaded
+
+        credentials_by_name = await _run_fast(load_credentials)
+
     for name in names:
         current = existing_accounts.get(name)
         credentials = None
         if relogin_mode == "saved-credentials":
-            try:
-                credentials = credential_store.get(name) if current is not None else None
-            except CredentialStoreError:
+            credentials, cred_error = credentials_by_name.get(name, (None, None))
+            if cred_error is not None:
                 results.append({
                     "name": name,
                     "email": (current or {}).get("email", ""),
@@ -6516,12 +6627,12 @@ async def admin_accounts_muse_bulk(
     names = list(dict.fromkeys(str(name or "").strip() for name in body.names if str(name or "").strip()))
     if not names:
         raise HTTPException(422, "Hãy chọn ít nhất một profile")
-    existing = set(pool.accounts)
+    existing = set(await _run_fast(pool.list_account_names))
     missing = [name for name in names if name not in existing]
     if missing:
         raise HTTPException(404, "Không tìm thấy profile: " + ", ".join(missing[:5]))
     if not body.enabled:
-        pool.set_muse_enabled_many(names, False)
+        await _run_fast(pool.set_muse_enabled_many, names, False)
         return {"ok": True, "updated": len(names), "enabled": False}
 
     results = []
@@ -6553,75 +6664,80 @@ async def admin_accounts_muse_bulk(
 async def admin_account_patch(name: str, body: AccountPatch,
                               x_admin_key: str | None = Header(default=None)):
     _admin_auth(x_admin_key)
-    if name not in pool.accounts:
+    if not pool.has_account(name):
         raise HTTPException(404, "account not found")
     add_job = JOBS.get(name, {})
     if add_job.get("status") in {"queued", "running"}:
         raise HTTPException(409, "account login is queued or running")
-    enabling_dola = body.scheduling is True
+    if body.scheduling is True:
+        raise HTTPException(410, "Đã ngừng điều phối Seedance Dola.")
     enabling_muse = body.muse_enabled is True
     enabling_flow = body.flow_enabled is True
-    if (enabling_dola or enabling_muse or enabling_flow) and name in OPEN_PROFILE_SESSIONS:
+    if (enabling_muse or enabling_flow) and name in OPEN_PROFILE_SESSIONS:
         raise HTTPException(409, "Profile đang mở; hãy đóng profile trước khi xác minh hoặc đổi dịch vụ")
-    if (enabling_dola or enabling_muse or enabling_flow) and pool.account_is_busy(name):
+    if (enabling_muse or enabling_flow) and pool.account_is_busy(name):
         raise HTTPException(409, "Profile đang bận; hãy thử lại sau")
-    if enabling_dola:
-        async with ACCOUNT_LOGIN_SEMAPHORE:
-            dola_ok = await pool.verify_account(name)
-        if not dola_ok:
-            raise HTTPException(409, "Chưa bật điều phối Dola: session Dola chưa hợp lệ. Hãy đăng nhập Dola trong profile rồi thử lại.")
     if enabling_muse:
         async with ACCOUNT_LOGIN_SEMAPHORE:
             muse_ok = await _verify_muse_profile_session(name)
         if not muse_ok:
             raise HTTPException(409, "Chưa bật Muse: session Muse chưa hợp lệ. Hãy đăng nhập Muse trong profile rồi thử lại.")
     if enabling_flow:
-        async with ACCOUNT_LOGIN_SEMAPHORE:
-            flow_ok = await _verify_flow_profile_session(name)
+        try:
+            async with ACCOUNT_LOGIN_SEMAPHORE:
+                flow_ok = await _verify_flow_profile_session(name)
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except PlaywrightTimeoutError as exc:
+            raise HTTPException(504, "Google Flow tải quá lâu. Hãy kiểm tra mạng hoặc proxy của profile.") from exc
         if not flow_ok:
             raise HTTPException(409, "Chưa bật Flow: session Google Flow chưa hợp lệ. Hãy mở profile, đăng nhập Flow rồi đóng profile để thử lại.")
-    if body.scheduling is not None:
-        pool.set_scheduling(name, body.scheduling, manual=True)
-    if body.muse_enabled is not None:
-        pool.set_muse_enabled(name, body.muse_enabled)
     if body.flow_enabled is not None:
         if body.flow_enabled is False:
             # Serialize disabling Flow with queued-job claims so no worker can
             # claim an unsent job against a profile after it is switched off.
             async with FLOW_BATCH_SELECTION_LOCK:
-                pool.set_flow_enabled(name, False)
-                await asyncio.to_thread(
+                await _run_fast(pool.set_flow_enabled, name, False)
+                await _run_fast(
                     _reject_queued_flow_jobs_for_ineligible_profile,
                     name,
                 )
         else:
             async with FLOW_BATCH_SELECTION_LOCK:
-                pool.set_flow_enabled(name, True)
-    if body.muse_video_enabled is not None:
-        pool.set_muse_video_enabled(
-            name,
-            body.muse_video_enabled,
-            reason="" if body.muse_video_enabled else "Tắt tạo video cho profile này theo cấu hình quản trị.",
-        )
-    if body.note is not None:
-        pool.set_note(name, body.note)
-    if body.email is not None:
-        pool.set_email(name, body.email)
-    if body.proxy_id is not None:
-        proxy_id = str(body.proxy_id or "").strip() or None
-        try:
+                await _run_fast(pool.set_flow_enabled, name, True)
+
+    def apply_remaining_patches():
+        if body.scheduling is not None:
+            pool.set_scheduling(name, body.scheduling, manual=True)
+        if body.muse_enabled is not None:
+            pool.set_muse_enabled(name, body.muse_enabled)
+        if body.muse_video_enabled is not None:
+            pool.set_muse_video_enabled(
+                name,
+                body.muse_video_enabled,
+                reason="" if body.muse_video_enabled else "Tắt tạo video cho profile này theo cấu hình quản trị.",
+            )
+        if body.note is not None:
+            pool.set_note(name, body.note)
+        if body.email is not None:
+            pool.set_email(name, body.email)
+        if body.proxy_id is not None:
+            proxy_id = str(body.proxy_id or "").strip() or None
             pool.set_proxy(name, proxy_id)
-        except KeyError as exc:
-            raise HTTPException(404, str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
+
+    try:
+        await _run_fast(apply_remaining_patches)
+    except KeyError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     return {"ok": True}
 
 
 @app.delete("/api/admin/accounts/{name}")
 async def admin_account_delete(name: str, x_admin_key: str | None = Header(default=None)):
     _admin_auth(x_admin_key)
-    if name not in pool.accounts:
+    if not pool.has_account(name):
         raise HTTPException(404, "account not found")
     add_job = JOBS.get(name, {})
     if add_job.get("status") in {"queued", "running"}:
@@ -6629,8 +6745,8 @@ async def admin_account_delete(name: str, x_admin_key: str | None = Header(defau
     if name in OPEN_PROFILE_SESSIONS:
         raise HTTPException(409, "profile Chromium đang mở; hãy đóng profile trước")
     try:
-        credential_store.delete(name)
-        pool.delete_account(name)
+        await _run_slow_io(credential_store.delete, name)
+        await _run_slow_io(pool.delete_account, name)
         JOBS.pop(name, None)
     except CredentialStoreError as exc:
         raise HTTPException(503, "Không thể xoá thông tin đăng nhập đã mã hoá") from exc
@@ -6639,7 +6755,6 @@ async def admin_account_delete(name: str, x_admin_key: str | None = Header(defau
     return {"ok": True}
 
 
-@app.post("/api/admin/accounts/{name}/verify")
 async def admin_account_verify(name: str, x_admin_key: str | None = Header(default=None)):
     _admin_auth(x_admin_key)
     add_job = JOBS.get(name, {})
@@ -6664,7 +6779,7 @@ async def admin_account_open_profile(name: str, x_admin_key: str | None = Header
     _admin_auth(x_admin_key)
     if not NAME_RE.match(name):
         raise HTTPException(400, "invalid account name")
-    if name not in pool.accounts:
+    if not pool.has_account(name):
         raise HTTPException(404, "account not found")
     try:
         result = await _open_account_profile(name)
@@ -6694,7 +6809,7 @@ def _resolve_flow_profile(account_email: str) -> tuple[str, dict, str]:
         )
     ]
     if not matches:
-        raise HTTPException(404, "Không tìm thấy profile Seedance cho tài khoản Google này")
+        raise HTTPException(404, "Không tìm thấy profile cho tài khoản Google này")
     selected = matches[0]
     return (
         str(selected.get("name") or ""),
@@ -6725,39 +6840,186 @@ class FlowCreditExhaustedError(RuntimeError):
         )
 
 
+class FlowGenerationFailureError(RuntimeError):
+    """Google Flow reported a blocked, rate-limited, or refused generation."""
+
+    def __init__(self, failure_code: str, provider_message: str):
+        self.failure_code = str(failure_code or "FLOW_GENERATION_REFUSED")
+        self.provider_message = " ".join(str(provider_message or "").split())[:360]
+        super().__init__(self.provider_message or self.failure_code)
+
+
+def _classify_flow_exception_code(exc: Exception) -> str:
+    explicit = str(getattr(exc, "failure_code", "") or "").strip()
+    if explicit:
+        return explicit
+    msg = str(exc or "").casefold()
+    if "chưa đăng nhập flow" in msg or "sign in" in msg:
+        return "FLOW_AUTH_REQUIRED"
+    if any(marker in msg for marker in (
+        "err_timed_out",
+        "err_tunnel_connection_failed",
+        "err_connection_",
+        "err_name_not_resolved",
+        "err_proxy_",
+        "err_aborted",
+        "net::err_",
+    )):
+        return "FLOW_NETWORK_ERROR"
+    return ""
+
+
+_FLOW_GENERATION_BLOCKED_PATTERNS = tuple(re.compile(pattern, re.I) for pattern in (
+    r"\b(?:violat(?:es?|ed|ing)|against)\s+(?:our\s+)?(?:content\s+|safety\s+|usage\s+)?polic(?:y|ies)\b",
+    r"\b(?:safety|content)\s+(?:policy|policies|filter|filters|check|checks|guidelines?|restrictions?)\b.{0,80}\b(?:block(?:ed)?|trigger(?:ed)?|prevent(?:ed)?|refus(?:ed)?|fail(?:ed)?)\b",
+    r"\b(?:blocked|flagged|prevented|rejected)\s+(?:by|for|due to)\s+(?:safety|policy|policies|content|guidelines?|restricted)\b",
+    r"\b(?:unable|can't|cannot|could(?:n't| not))\s+(?:to\s+)?(?:generate|create|show|make)\s+(?:this|that|the requested|an?|any)?\s*(?:image|images|video|videos|clip|content|media|output)\b.{0,80}\b(?:policy|polic|safety|blocked|restricted|unsafe|public figure|minor|child)\b",
+    r"\b(?:public\s+figures?|prominent\s+people|child\s+safety|sexual|graphic\s+violence|self[- ]harm|hate\s+speech|harmful\s+content|unsafe\s+content)\b",
+    r"\b(?:vi phạm|trái với)\s+(?:chính sách|quy tắc|nguyên tắc|hướng dẫn)\b",
+    r"\b(?:bị\s+chặn|đã\s+chặn|không\s+thể\s+tạo)\b.{0,80}\b(?:an\s+toàn|chính\s+sách|nội\s+dung\s+không\s+phù\s+hợp|bộ\s+lọc|hạn\s+chế|người\s+nổi\s+tiếng|trẻ\s+em|nhạy\s+cảm)\b",
+    r"\bnội\s+dung\s+(?:không\s+phù\s+hợp|bị\s+chặn|bị\s+hạn\s+chế|vi\s+phạm)\b",
+))
+
+_FLOW_RATE_LIMITED_PATTERNS = tuple(re.compile(pattern, re.I) for pattern in (
+    r"\btoo\s+many\s+requests\b",
+    r"\brate\s+limit(?:ed|s)?\b",
+    r"\bquota\s+(?:exceeded|reached|limit)\b",
+    r"\b(?:service|model|server|flow)\s+(?:is\s+)?temporarily\s+unavailable\b",
+    r"\b(?:try|please\s+try)\s+again\s+(?:later|in\s+a\s+(?:few|moment|minute|while))\b",
+    r"\b(?:high\s+demand|at\s+capacity|overloaded)\b",
+    r"\bquá\s+nhiều\s+yêu\s+cầu\b",
+    r"\bgiới\s+hạn\s+(?:tốc\s+độ|yêu\s+cầu|lượt\s+tạo)\b",
+    r"\btạm\s+thời\s+không\s+khả\s+dụng\b",
+    r"\bvui\s+lòng\s+thử\s+lại\s+sau\b",
+))
+
 _FLOW_VIDEO_GENERATION_FAILURE_PATTERNS = tuple(re.compile(pattern, re.I) for pattern in (
-    r"\b(?:video|generation)\s+(?:was\s+)?(?:not successful|unsuccessful|failed|failure)\b",
-    r"\b(?:failed|unable)\s+to\s+(?:generate|create)\s+(?:a\s+|the\s+)?(?:video|clip)\b",
-    r"\b(?:could(?:n't| not)|cannot|can't)\s+(?:generate|create)\s+(?:a\s+|the\s+)?(?:video|clip)\b",
-    r"\b(?:video|clip)\s+(?:could(?:n't| not)|cannot|can't)\s+be\s+(?:generated|created)\b",
-    r"\b(?:could(?:n't| not)|cannot|can't)\s+complete\s+(?:the\s+)?(?:video\s+)?generation\b",
-    r"\b(?:video|generation)\s+did(?:n't| not)\s+(?:complete|succeed)\b",
-    r"\b(?:tạo video|video)\s+(?:không thành công|thất bại|bị lỗi)\b",
+    r"\b(?:video|image|generation)\s+(?:was\s+)?(?:not successful|unsuccessful|failed|failure)\b",
+    r"\b(?:failed|unable)\s+to\s+(?:generate|create)\s+(?:a\s+|the\s+)?(?:video|clip|image|images)\b",
+    r"\b(?:could(?:n't| not)|cannot|can't)\s+(?:generate|create)\s+(?:a\s+|the\s+)?(?:video|clip|image|images)\b",
+    r"\b(?:video|clip|image)\s+(?:could(?:n't| not)|cannot|can't)\s+be\s+(?:generated|created)\b",
+    r"\b(?:could(?:n't| not)|cannot|can't)\s+complete\s+(?:the\s+)?(?:video\s+|image\s+)?generation\b",
+    r"\b(?:video|image|generation)\s+did(?:n't| not)\s+(?:complete|succeed)\b",
+    r"\b(?:tạo video|video|tạo ảnh|hình ảnh)\s+(?:không thành công|thất bại|bị lỗi)\b",
     # Flow's Vietnamese failed-result card uses the standalone heading
     # "Không thành công" without mentioning video in the same text node.
     r"\bkhông thành công\b",
-    r"\bkhông\s+(?:thể|tạo được)\s+video\b",
-    r"\b(?:video|tạo video).{0,60}(?:không thành công|thất bại)\b",
+    r"\bkhông\s+(?:thể|tạo được)\s+(?:video|ảnh|hình ảnh)\b",
+    r"\b(?:video|tạo video|ảnh|tạo ảnh).{0,60}(?:không thành công|thất bại)\b",
     r"\b(?:not successful|unsuccessful)\b",
+    r"\bsomething\s+went\s+wrong\b",
+    r"\btry\s+a\s+different\s+(?:prompt|image|photo|description|idea)\b",
+    r"\bthử\s+(?:một\s+)?(?:câu\s+lệnh|prompt|ảnh|mô\s+tả)\s+khác\b",
 ))
 
 
-def _flow_video_failure_match_counts(body_text: str, prompt: str = "") -> tuple[str, list[int]]:
+def _flow_failure_text_cleaned(body_text: str, prompt: str = "") -> str:
     text = " ".join(str(body_text or "").split())
     prompt_text = " ".join(str(prompt or "").split())
     if prompt_text:
         text = re.sub(re.escape(prompt_text), " ", text, flags=re.I)
         text = " ".join(text.split())
-    return text, [len(pattern.findall(text)) for pattern in _FLOW_VIDEO_GENERATION_FAILURE_PATTERNS]
+    return text
+
+
+def _flow_video_failure_match_counts(body_text: str, prompt: str = "") -> tuple[str, list[int]]:
+    text = _flow_failure_text_cleaned(body_text, prompt)
+    all_patterns = (
+        *_FLOW_VIDEO_GENERATION_FAILURE_PATTERNS,
+        *_FLOW_GENERATION_BLOCKED_PATTERNS,
+        *_FLOW_RATE_LIMITED_PATTERNS,
+    )
+    return text, [len(pattern.findall(text)) for pattern in all_patterns]
+
+
+async def _flow_read_failure_surface_text(page) -> str:
+    chunks: list[str] = []
+    try:
+        chunks.append(str(await page.locator("body").inner_text(timeout=5000) or ""))
+    except Exception:
+        pass
+    try:
+        alert_texts = await page.locator(
+            '[role="alert"], [role="alertdialog"], [aria-live="assertive"], '
+            'mat-snack-bar-container, simple-snack-bar'
+        ).evaluate_all(
+            "elements => elements.map(element => element.innerText || element.textContent || '')"
+        )
+        if isinstance(alert_texts, list):
+            chunks.extend(str(item or "") for item in alert_texts)
+    except Exception:
+        pass
+    return " ".join(part for part in chunks if part)
 
 
 async def _flow_video_failure_snapshot(page, prompt: str = "") -> list[int]:
-    try:
-        body_text = await page.locator("body").inner_text(timeout=5000)
-    except Exception:
-        body_text = ""
+    body_text = await _flow_read_failure_surface_text(page)
     _text, counts = _flow_video_failure_match_counts(body_text, prompt)
     return counts
+
+
+def _flow_classify_failure_excerpt(excerpt: str, default_code: str = "FLOW_GENERATION_REFUSED") -> str:
+    cleaned = " ".join(str(excerpt or "").split())
+    if not cleaned:
+        return default_code
+    if any(pattern.search(cleaned) for pattern in _FLOW_GENERATION_BLOCKED_PATTERNS):
+        return "FLOW_GENERATION_BLOCKED"
+    if any(pattern.search(cleaned) for pattern in _FLOW_RATE_LIMITED_PATTERNS):
+        return "FLOW_RATE_LIMITED"
+    return default_code
+
+
+async def _flow_new_generation_failure_classified(
+    page,
+    prompt: str,
+    before_counts: list[int] | None,
+) -> tuple[str, str]:
+    body_text = await _flow_read_failure_surface_text(page)
+    if not body_text:
+        return "", ""
+    text = _flow_failure_text_cleaned(body_text, prompt)
+    baseline = before_counts if isinstance(before_counts, list) else []
+    offset_video = 0
+    offset_blocked = len(_FLOW_VIDEO_GENERATION_FAILURE_PATTERNS)
+    offset_rate = offset_blocked + len(_FLOW_GENERATION_BLOCKED_PATTERNS)
+
+    best_match = None
+    best_code = ""
+    for code, patterns, base_offset in (
+        ("FLOW_GENERATION_BLOCKED", _FLOW_GENERATION_BLOCKED_PATTERNS, offset_blocked),
+        ("FLOW_RATE_LIMITED", _FLOW_RATE_LIMITED_PATTERNS, offset_rate),
+        ("FLOW_GENERATION_REFUSED", _FLOW_VIDEO_GENERATION_FAILURE_PATTERNS, offset_video),
+    ):
+        for local_idx, pattern in enumerate(patterns):
+            idx = base_offset + local_idx
+            previous_count = int(baseline[idx] or 0) if idx < len(baseline) else 0
+            matches = list(pattern.finditer(text))
+            if len(matches) <= previous_count:
+                continue
+            match = matches[previous_count]
+            if (
+                best_match is None
+                or match.start() < best_match.start()
+                or (
+                    match.start() == best_match.start()
+                    and code == "FLOW_GENERATION_BLOCKED"
+                    and best_code != "FLOW_GENERATION_BLOCKED"
+                )
+            ):
+                best_match = match
+                best_code = code
+    if best_match is None:
+        return "", ""
+    context = text[best_match.start():min(len(text), best_match.end() + 240)]
+    cleaned = re.sub(
+        r"^(?:warning|error|info|report)\s+",
+        "",
+        " ".join(context.split()),
+        flags=re.I,
+    )
+    excerpt = cleaned[:360] or best_match.group(0)
+    resolved_code = _flow_classify_failure_excerpt(excerpt, default_code=best_code)
+    return resolved_code, excerpt
 
 
 async def _flow_new_video_generation_failure(
@@ -6765,27 +7027,8 @@ async def _flow_new_video_generation_failure(
     prompt: str,
     before_counts: list[int] | None,
 ) -> str:
-    try:
-        body_text = await page.locator("body").inner_text(timeout=5000)
-    except Exception:
-        return ""
-    text, _counts = _flow_video_failure_match_counts(body_text, prompt)
-    baseline = before_counts if isinstance(before_counts, list) else []
-    for index, pattern in enumerate(_FLOW_VIDEO_GENERATION_FAILURE_PATTERNS):
-        previous_count = int(baseline[index] or 0) if index < len(baseline) else 0
-        matches = list(pattern.finditer(text))
-        if len(matches) <= previous_count:
-            continue
-        match = matches[previous_count]
-        context = text[match.start():min(len(text), match.end() + 240)]
-        cleaned = re.sub(
-            r"^(?:warning|error|info|report)\s+",
-            "",
-            " ".join(context.split()),
-            flags=re.I,
-        )
-        return cleaned[:360] or match.group(0)
-    return ""
+    _code, excerpt = await _flow_new_generation_failure_classified(page, prompt, before_counts)
+    return excerpt
 
 
 def _flow_credit_exhausted_text(value: str, prompt: str = "") -> bool:
@@ -6862,6 +7105,17 @@ def _flow_page_is_authenticated(page_url: str, body_text: str) -> bool:
     ) or bool(_flow_project_id_from_url(page_url))
 
 
+async def _flow_session_is_authenticated(page, body_text: str) -> bool:
+    url = str(page.url or "")
+    if _flow_page_is_authenticated(url, body_text):
+        return True
+    if urlparse(url).hostname != "flow.google.com" or _flow_requires_sign_in(url, body_text):
+        return False
+    # The new home screen can show a creation prompt without a project list.
+    account = page.get_by_role("button", name=re.compile(r"^(Google Account|Tài khoản Google):", re.I))
+    return await account.first.is_visible() and await page.get_by_role("textbox").first.is_visible()
+
+
 @app.post("/api/admin/flow/profile/inspect")
 async def admin_flow_profile_inspect(
     body: FlowProfileInspectRequest,
@@ -6905,7 +7159,7 @@ async def admin_flow_profile_inspect(
         await flow_page.bring_to_front()
         body_text = await flow_page.locator("body").inner_text(timeout=10000)
         flow_title = await flow_page.title()
-        flow_login_ok = _flow_page_is_authenticated(str(flow_page.url or ""), body_text)
+        flow_login_ok = await _flow_session_is_authenticated(flow_page, body_text)
         if _flow_requires_sign_in(str(flow_page.url or ""), body_text):
             pool.set_flow_login_status(account_name, False)
         elif flow_login_ok:
@@ -6947,12 +7201,36 @@ async def admin_flow_profile_inspect(
         raise HTTPException(503, "Không thể mở hoặc đọc giao diện Google Flow trong profile đã chọn.") from exc
 
 
+_OWNER_EMAIL_MAP_CACHE: dict[str, object] = {"expires_at": 0.0, "data": {}}
+_OWNER_EMAIL_MAP_TTL_SEC = 30.0
+
+
+def _cached_owner_email_map() -> dict[str, str]:
+    now = time.monotonic()
+    if now < float(_OWNER_EMAIL_MAP_CACHE.get("expires_at") or 0.0):
+        data = _OWNER_EMAIL_MAP_CACHE.get("data")
+        if isinstance(data, dict):
+            return data
+    fresh = store.owner_email_map()
+    _OWNER_EMAIL_MAP_CACHE["data"] = fresh
+    _OWNER_EMAIL_MAP_CACHE["expires_at"] = now + _OWNER_EMAIL_MAP_TTL_SEC
+    return fresh
+
+
+def _compact_prompt_preview(prompt: object, limit: int = 240) -> tuple[str, bool]:
+    text = str(prompt or "")
+    if len(text) <= limit:
+        return text, False
+    return text[:limit].rstrip() + "…", True
+
+
 def _flow_job_response(
     row: dict,
     *,
     include_billing: bool = False,
     include_owner: bool = False,
     owner_email_map: dict[str, str] | None = None,
+    compact: bool = False,
 ) -> dict:
     project_id = str(row.get("project_id") or "")
     project_url = (
@@ -6960,20 +7238,28 @@ def _flow_job_response(
         if project_id
         else "https://flow.google.com/"
     )
+    ref_images = list(row.get("reference_images") or [])
+    ref_names = list(row.get("reference_image_names") or [])
+    if compact:
+        prompt_value, prompt_truncated = _compact_prompt_preview(row.get("prompt"))
+    else:
+        prompt_value, prompt_truncated = row.get("prompt"), False
     response = {
         "id": row.get("id"),
         "batch_id": row.get("batch_id"),
         "status": row.get("status"),
         "media_type": row.get("media_type") or "image",
-        "prompt": row.get("prompt"),
+        "prompt": prompt_value,
+        "prompt_truncated": prompt_truncated,
         "model": row.get("model"),
         "ratio": row.get("ratio") or "16:9",
         "duration": row.get("duration"),
         "resolution": row.get("resolution") or "720p",
         "download_resolution": row.get("download_resolution") or "",
         "reference_mode": row.get("reference_mode") or "ingredients",
-        "reference_images": list(row.get("reference_images") or []),
-        "reference_image_names": list(row.get("reference_image_names") or []),
+        "reference_count": len(ref_images),
+        "reference_images": [] if compact else ref_images,
+        "reference_image_names": [] if compact else ref_names,
         "submission_state": row.get("submission_state") or "",
         "can_poll": FlowBatchStore.can_resume_poll_only(row),
         "account_email": row.get("account_email") or row.get("account"),
@@ -6994,7 +7280,7 @@ def _flow_job_response(
         )
         response["owner_id"] = owner_id
         response["owner_email"] = resolved_email
-    if include_billing and row.get("billing_reservation_id"):
+    if include_billing and False:
         response["billing"] = _flow_job_billing_response(row)
     return response
 
@@ -7022,13 +7308,13 @@ def _resolve_enabled_flow_profile(account_email: str) -> tuple[str, dict, str]:
         )
     ]
     if not matches:
-        raise HTTPException(404, f"Không tìm thấy profile Seedance cho {email}")
+        raise HTTPException(404, f"Không tìm thấy profile cho {email}")
     selected = matches[0]
     if selected.get("flow_enabled") is not True:
         reason = str(selected.get("flow_disabled_reason") or "").strip()
         if reason:
             raise HTTPException(409, f"Điều phối Flow của profile {email} đã tắt: {reason}")
-        raise HTTPException(409, f"Profile {email} chưa bật điều phối Flow tại Tài khoản Seedance")
+        raise HTTPException(409, f"Profile {email} chưa bật điều phối Flow tại Tài khoản Muse và Flow")
     if selected.get("flow_login_ok") is not True:
         raise HTTPException(
             409,
@@ -7078,7 +7364,7 @@ def _reject_queued_flow_jobs_for_ineligible_profile(account_name: str):
     failure_code, message = failure
     queued = flow_batch_store.queued_for_account(
         name,
-        limit=FLOW_MAX_ACTIVE_PER_PROFILE,
+        limit=None,
     )
     failed = []
     for row in queued:
@@ -7140,22 +7426,20 @@ def _select_flow_assignments(
                 continue
             active_flow = int(flow_loads.get(name, 0))
             projected_flow = int(projected.get(name, 0))
-            if active_flow + projected_flow >= FLOW_MAX_ACTIVE_PER_PROFILE:
-                continue
+            is_full = (active_flow + projected_flow) >= FLOW_MAX_ACTIVE_PER_PROFILE
+            is_busy_other = bool(pool.account_is_busy(name) and active_flow == 0)
             active_total = (
                 active_flow
                 + int(muse_usage.get(name, {}).get("active_tasks", 0))
                 + projected_flow
             )
-            if pool.account_is_busy(name) and active_total == 0:
-                continue
             email = str(account.get("google_email") or account.get("email") or name)
-            eligible.append((active_total, name.casefold(), name, email))
+            eligible.append((is_full, is_busy_other, active_total, name.casefold(), name, email))
         if not eligible:
             if pinned_name:
                 raise HTTPException(
-                    429,
-                    f"Profile {pinned_email or account_email} đã đủ 5 job Flow đang chạy hoặc đang bận.",
+                    409,
+                    f"Profile {pinned_email or account_email} đang mở thủ công để thao tác; hãy đóng profile trước khi gửi job Flow.",
                 )
             if not enabled_count:
                 paused_reasons = list(dict.fromkeys(
@@ -7177,11 +7461,21 @@ def _select_flow_assignments(
                     409,
                     "Chưa có profile Flow đăng nhập và xác minh. Mở profile Flow, đăng nhập Google Flow rồi đóng profile để Gateway kiểm tra session.",
                 )
-            raise HTTPException(
-                429,
-                "Các profile Flow đang bật đã đủ 5 job mỗi profile hoặc đang bận. Hãy đợi một job hoàn tất.",
+            has_unexcluded_ready = any(
+                str(item.get("name") or "").strip() not in excluded
+                and _flow_profile_eligibility_error(item) is None
+                for item in accounts
             )
-        _, _, name, email = min(eligible)
+            if not has_unexcluded_ready:
+                raise HTTPException(
+                    409,
+                    "Không còn profile Flow khả dụng khác để chuyển job.",
+                )
+            raise HTTPException(
+                409,
+                "Các profile Flow đang bật hiện đang mở thủ công. Hãy đóng cửa sổ profile trước khi gửi job Flow.",
+            )
+        _, _, _, _, name, email = min(eligible)
         assignments.append((name, email))
         projected[name] = projected.get(name, 0) + 1
     return assignments
@@ -7322,7 +7616,7 @@ async def _flow_select_menu_option(
     target_lower = target.casefold()
     target_ratio_code = "crop_" + target_lower.replace(":", "_") if ratio else ""
     options = page.locator(
-        "button, [role='button'], [role='option'], [role='menuitem'], [role='radio'], "
+        "button, [role='button'], [role='option'], [role='menuitem'], [role='menuitemradio'], [role='radio'], "
         "mat-button-toggle, mat-radio-button"
     )
     timeout_seconds = max(0, int(timeout_ms)) / 1000
@@ -7364,9 +7658,17 @@ async def _flow_select_menu_option(
                     re.compile(rf"(?<!\d){re.escape(ratio_parts[0])}\s*[:/]\s*{re.escape(ratio_parts[1])}(?!\d)")
                     if len(ratio_parts) == 2 else None
                 )
+                ratio_aliases = {
+                    "1:1": ("crop_square", "crop_1_1", "vuông", "square"),
+                    "16:9": ("crop_16_9", "crop_landscape", "landscape", "ngang"),
+                    "9:16": ("crop_9_16", "crop_portrait", "portrait", "dọc"),
+                    "4:3": ("crop_4_3",),
+                    "3:4": ("crop_3_4",),
+                }.get(target_lower, ())
                 matches = bool(
                     target_ratio_code in searchable_label
                     or (ratio_pattern and ratio_pattern.search(searchable_label))
+                    or any(alias in searchable_label for alias in ratio_aliases)
                 )
             else:
                 matches = (
@@ -7532,9 +7834,59 @@ async def _flow_select_video_option(
     raise RuntimeError(f"Google Flow không hiển thị lựa chọn {setting_name} {target_pattern.pattern}")
 
 
+async def _flow_select_image_ratio(page, ratio: str) -> bool:
+    """Select an aspect ratio in Flow's image settings (supports dropdown and direct buttons)."""
+    ratio_norm = str(ratio or "").strip().casefold()
+    ratio_code = "crop_" + ratio_norm.replace(":", "_")
+    ratio_aliases = {
+        "1:1": ("crop_square", "crop_1_1", "vuông", "square"),
+        "16:9": ("crop_16_9", "crop_landscape", "landscape", "ngang"),
+        "9:16": ("crop_9_16", "crop_portrait", "portrait", "dọc"),
+        "4:3": ("crop_4_3",),
+        "3:4": ("crop_3_4",),
+    }.get(ratio_norm, ())
+    ratio_parts = ratio_norm.split(":", 1)
+    ratio_pattern = (
+        re.compile(rf"(?<!\d){re.escape(ratio_parts[0])}\s*[:/]\s*{re.escape(ratio_parts[1])}(?!\d)")
+        if len(ratio_parts) == 2 else None
+    )
+    dropdown = page.locator(
+        "flow-prompt-box-settings button[aria-label*='Tỷ lệ khung hình' i], "
+        "flow-prompt-box-settings button[aria-label*='Aspect ratio' i]"
+    ).first
+    has_dropdown = False
+    dd_deadline = time.monotonic() + 2.0
+    while time.monotonic() < dd_deadline:
+        try:
+            if await dropdown.count() and await dropdown.is_visible():
+                has_dropdown = True
+                break
+        except Exception:
+            break
+        await page.wait_for_timeout(150)
+    if has_dropdown:
+        current_label = await _flow_read_control_label(dropdown)
+        current_cf = current_label.casefold()
+        if (
+            ratio_code in current_cf
+            or (ratio_pattern and ratio_pattern.search(current_cf))
+            or any(alias in current_cf for alias in ratio_aliases)
+        ):
+            return True
+        try:
+            await dropdown.click(timeout=FLOW_ACTION_TIMEOUT_MS)
+        except Exception:
+            await dropdown.click(timeout=FLOW_ACTION_TIMEOUT_MS, force=True)
+        await page.wait_for_timeout(400)
+    return await _flow_select_menu_option(page, ratio, ratio=True)
+
+
 async def _flow_configure_generation(page, model: str, ratio: str):
-    model_label = FLOW_ALLOWED_MODELS[model]
-    button, current_text = await _flow_wait_for_settings_button(page)
+    model_label = FLOW_ALLOWED_MODELS.get(model) or FLOW_ALLOWED_MODELS["flow-nano-banana-3"]
+    button, current_text = await _flow_wait_for_settings_button(page, timeout_ms=3000)
+    if button is None:
+        await _flow_activate_direct_command(page, "image")
+        button, current_text = await _flow_wait_for_settings_button(page)
     if button is None:
         try:
             controls = await page.locator(
@@ -7568,7 +7920,11 @@ async def _flow_configure_generation(page, model: str, ratio: str):
     # The current Flow composer opens a settings panel with accessible radio
     # controls and a model-group dropdown instead of the older summary menu.
     normalized_settings = current_text.casefold()
-    if "điều kiện kích hoạt cài đặt" in normalized_settings or "generation settings" in normalized_settings:
+    if (
+        "điều kiện kích hoạt cài đặt" in normalized_settings
+        or "generation settings" in normalized_settings
+        or "settings trigger" in normalized_settings
+    ):
         if not await _flow_click_settings_button(page, button):
             raise RuntimeError("Không mở được phần cấu hình ảnh trong Google Flow")
         await page.wait_for_timeout(600)
@@ -7585,7 +7941,7 @@ async def _flow_configure_generation(page, model: str, ratio: str):
                 await _flow_click_settings_button(page, reopen_btn)
                 await page.wait_for_timeout(400)
                 await _flow_select_settings_category(page, "image")
-        if not await _flow_select_menu_option(page, ratio, ratio=True):
+        if not await _flow_select_image_ratio(page, ratio):
             await page.keyboard.press("Escape")
             raise RuntimeError(f"Google Flow không hiển thị tỷ lệ {ratio}")
         await page.keyboard.press("Escape")
@@ -7612,7 +7968,7 @@ async def _flow_configure_generation(page, model: str, ratio: str):
         if not await _flow_click_settings_button(page, button):
             raise RuntimeError(f"Không mở được lựa chọn tỷ lệ {ratio} trong Google Flow")
         await page.wait_for_timeout(400)
-        if not await _flow_select_menu_option(page, ratio, ratio=True):
+        if not await _flow_select_image_ratio(page, ratio):
             await page.keyboard.press("Escape")
             raise RuntimeError(f"Google Flow không hiển thị tỷ lệ {ratio}")
         await page.wait_for_timeout(500)
@@ -7623,22 +7979,44 @@ async def _flow_configure_generation(page, model: str, ratio: str):
 async def _flow_select_image_model(page, model_label: str) -> bool:
     def _normalize_model_text(raw: str) -> str:
         text = " ".join(str(raw or "").split())
-        return re.sub(r"\barrow_drop_down\b", "", text, flags=re.I).strip()
+        text = re.sub(r"\barrow_drop_down\b", "", text, flags=re.I).strip()
+        text = re.sub(r"\b(?:new|mới|beta|preview)\b$", "", text, flags=re.I).strip()
+        return re.sub(r"^[^\w]+|[^\w]+$", "", text).strip()
 
     target_norm = _normalize_model_text(model_label).casefold()
+    target_word_re = re.compile(rf"(?:^|[^\w\.]){re.escape(target_norm)}(?:$|[^\w\.])", re.I)
+    aria_model_picker = page.locator(
+        "flow-prompt-box-settings button[aria-label*='Chọn nhóm mô hình' i], "
+        "flow-prompt-box-settings button[aria-label*='Select model group' i], "
+        "flow-prompt-box-settings button[aria-label*='Select model family' i], "
+        "flow-prompt-box-settings button[aria-label*='Choose model group' i]"
+    ).first
     selected_label = page.locator(
         "xpath=//flow-prompt-box-settings/div/button/span[2]/span"
     ).first
-    model_picker = page.locator("xpath=//flow-prompt-box-settings/div/button").first
+    fallback_model_picker = page.locator("xpath=//flow-prompt-box-settings/div/button").first
+
+    try:
+        use_aria_picker = bool(await aria_model_picker.count() and await aria_model_picker.is_visible())
+    except Exception:
+        use_aria_picker = False
+    model_picker = aria_model_picker if use_aria_picker else fallback_model_picker
 
     async def selected_model_matches() -> bool:
-        for candidate in (selected_label, model_picker):
+        candidates = (
+            (aria_model_picker, selected_label, fallback_model_picker)
+            if use_aria_picker
+            else (selected_label, fallback_model_picker)
+        )
+        for candidate in candidates:
             try:
                 if await candidate.count() and await candidate.is_visible():
                     current = _normalize_model_text(
                         await candidate.inner_text(timeout=800)
                     ).casefold()
-                    if current == target_norm:
+                    if current == target_norm or (
+                        current and target_word_re.search(current) and len(current) <= len(target_norm) + 12
+                    ):
                         return True
             except Exception:
                 continue
@@ -7859,8 +8237,40 @@ async def _flow_select_settings_category(page, category: str) -> bool:
                 )
                 return False
 
-            if await toggles.count() == 0:
-                break
+            if video_toggle is None and image_toggle is None:
+                # Direct slash-command mode (/image or /video) replaces the
+                # Image/Video mat-button-toggle switcher while keeping other
+                # toggles (such as x1/x2/x3/x4 or resolution) inside settings.
+                try:
+                    settings_btn, summary_text = await _flow_find_settings_button(page)
+                except Exception:
+                    settings_btn, summary_text = None, ""
+                box_text = ""
+                try:
+                    prompt_box = page.locator("flow-base-prompt-box").first
+                    if await prompt_box.count() and await prompt_box.is_visible():
+                        box_text = " ".join(str(await prompt_box.inner_text(timeout=800) or "").split())
+                except Exception:
+                    box_text = ""
+                combined_cf = f"{summary_text} {box_text}".casefold()
+                if category_key == "image" and (
+                    _flow_summary_indicates_image_mode(summary_text)
+                    or (
+                        bool(re.search(r"\b(?:hình ảnh|image)\b", box_text, re.I))
+                        and not bool(re.search(r"\b(?:video|videocam|omni|veo)\b", summary_text, re.I))
+                    )
+                ):
+                    return True
+                if category_key == "video" and (
+                    not _flow_summary_indicates_image_mode(summary_text)
+                    and (
+                        bool(re.search(r"\b(?:video|omni|veo)\b", summary_text, re.I))
+                        or bool(re.search(r"\b(?:video|videocam)\b", combined_cf, re.I))
+                    )
+                ):
+                    return True
+                if await toggles.count() == 0:
+                    break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
@@ -7902,9 +8312,23 @@ async def _flow_select_settings_category(page, category: str) -> bool:
 
 
 async def _flow_select_flow_video_model(page) -> bool:
+    aria_model_picker = page.locator(
+        "flow-prompt-box-settings button[aria-label*='Chọn nhóm mô hình' i], "
+        "flow-prompt-box-settings button[aria-label*='Select model group' i], "
+        "flow-prompt-box-settings button[aria-label*='Select model family' i], "
+        "flow-prompt-box-settings button[aria-label*='Choose model group' i]"
+    ).first
     selected_label = page.locator(
         'xpath=//flow-prompt-box-settings/div/button/span[2]/span'
     ).first
+    fallback_model_picker = page.locator(
+        "xpath=//flow-prompt-box-settings/div/button"
+    ).first
+    try:
+        use_aria_picker = bool(await aria_model_picker.count() and await aria_model_picker.is_visible())
+    except Exception:
+        use_aria_picker = False
+    model_picker = aria_model_picker if use_aria_picker else fallback_model_picker
     expected_labels = {
         " ".join(label.split()).casefold()
         for label in FLOW_VIDEO_MODEL_LABEL_ALIASES
@@ -7913,13 +8337,17 @@ async def _flow_select_flow_video_model(page) -> bool:
     async def selected_model_matches() -> bool:
         # This is the current-model label in Flow's video settings. Check it
         # before opening the picker; the menu can omit the already-selected item.
-        try:
-            if await selected_label.count() and await selected_label.is_visible():
-                current = " ".join((await selected_label.inner_text(timeout=800)).split())
-                current = re.sub(r"\barrow_drop_down\b", "", current, flags=re.I).strip()
-                return current.casefold() in expected_labels
-        except Exception:
-            pass
+        candidates = (aria_model_picker, selected_label) if use_aria_picker else (selected_label,)
+        for candidate in candidates:
+            try:
+                if await candidate.count() and await candidate.is_visible():
+                    current = " ".join((await candidate.inner_text(timeout=800)).split())
+                    current = re.sub(r"\barrow_drop_down\b", "", current, flags=re.I).strip()
+                    current = re.sub(r"^[^\w]+|[^\w]+$", "", current).strip()
+                    if current.casefold() in expected_labels:
+                        return True
+            except Exception:
+                pass
         return False
 
     if await selected_model_matches():
@@ -7928,9 +8356,6 @@ async def _flow_select_flow_video_model(page) -> bool:
     # The prior implementation only searched for an Omni 1.2 option. When
     # Flow showed Omni 1.1 as the current selection, its menu was still closed,
     # so the desired option did not exist in the visible DOM to click.
-    model_picker = page.locator(
-        "xpath=//flow-prompt-box-settings/div/button"
-    ).first
     try:
         if await model_picker.count() and await model_picker.is_visible() and await model_picker.is_enabled():
             await model_picker.click(timeout=10000)
@@ -8734,7 +9159,10 @@ async def _flow_configure_video_generation(
     resolution: str,
     task_id: str = "",
 ):
-    button, _ = await _flow_wait_for_settings_button(page)
+    button, _ = await _flow_wait_for_settings_button(page, timeout_ms=3000)
+    if button is None:
+        await _flow_activate_direct_command(page, "video")
+        button, _ = await _flow_wait_for_settings_button(page)
     if button is None:
         raise RuntimeError("Không tìm thấy nút cấu hình tạo video trong Google Flow")
 
@@ -9373,29 +9801,221 @@ async def _flow_find_create_project_button(page):
     return None
 
 
-async def _flow_disable_agent_mode(page, *, wait_for_chip: bool = False, account_name: str = ""):
+async def _flow_dismiss_walkthrough(page) -> bool:
+    """Dismiss Google Flow's walkthrough overlay if it is blocking clicks."""
+    try:
+        overlay = page.locator(".walkthrough-click-shield, .walkthrough-dialog").first
+        if not (await overlay.count() and await overlay.is_visible()):
+            return False
+    except Exception:
+        return False
+    for selector in (
+        ".walkthrough-dialog button:has-text('Bỏ qua')",
+        ".walkthrough-dialog button:has-text('Skip')",
+        ".walkthrough-dialog button[aria-label*='Đóng' i]",
+        ".walkthrough-dialog button[aria-label*='Close' i]",
+    ):
+        try:
+            btn = page.locator(selector).first
+            if await btn.count() and await btn.is_visible():
+                await btn.click(timeout=3000)
+                await page.wait_for_timeout(400)
+                return True
+        except Exception:
+            continue
+    try:
+        await page.keyboard.press("Escape")
+        await page.wait_for_timeout(300)
+    except Exception:
+        pass
+    return True
+
+
+async def _flow_activate_direct_command(
+    page,
+    media_type: str,
+    *,
+    account_name: str = "",
+) -> bool:
+    """Activate Flow's /image or /video direct slash command when present."""
+    normalized = "video" if str(media_type or "").strip().casefold() == "video" else "image"
+    command = "/video" if normalized == "video" else "/image"
+
+    def _matches_mode(summary_text: str, box_text: str) -> bool:
+        if normalized == "image":
+            return _flow_summary_indicates_image_mode(summary_text) or (
+                bool(re.search(r"\b(?:hình ảnh|image)\b", box_text, re.I))
+                and not bool(re.search(r"\b(?:video|videocam|omni|veo)\b", summary_text, re.I))
+            )
+        return (
+            not _flow_summary_indicates_image_mode(summary_text)
+            and (
+                bool(re.search(r"\b(?:video|omni|veo)\b", summary_text, re.I))
+                or bool(re.search(r"\b(?:video|videocam)\b", box_text, re.I))
+            )
+        )
+
+    async def _read_prompt_box_state() -> tuple[bool, str, str]:
+        btn = page.locator("flow-base-prompt-box button.settings-trigger-button").first
+        try:
+            btn_vis = bool(await btn.count() and await btn.is_visible())
+            summary_text = await _flow_read_control_label(btn) if btn_vis else ""
+        except Exception:
+            btn_vis, summary_text = False, ""
+        box_text = ""
+        try:
+            pb = page.locator("flow-base-prompt-box").first
+            if await pb.count() and await pb.is_visible():
+                box_text = " ".join(str(await pb.inner_text(timeout=800) or "").split())
+        except Exception:
+            box_text = ""
+        return btn_vis, summary_text, box_text
+
+    btn_vis, summary_text, box_text = await _read_prompt_box_state()
+    if btn_vis and _matches_mode(summary_text, box_text):
+        return True
+
+    # Remove any conflicting direct command chip before activating the target command.
+    remove_chip = page.locator(
+        "flow-base-prompt-box button[class*='direct-command-chip-remove'], "
+        "flow-base-prompt-box button[aria-label*='Xoá lệnh' i], "
+        "flow-base-prompt-box button[aria-label*='Remove command' i]"
+    ).first
+    try:
+        if await remove_chip.count() and await remove_chip.is_visible():
+            await remove_chip.click(timeout=3000)
+            await page.wait_for_timeout(400)
+    except Exception:
+        pass
+
+    tb = page.locator(
+        "flow-base-prompt-box [role='textbox'], flow-base-prompt-box [contenteditable='true']"
+    ).first
+    try:
+        if not (await tb.count() and await tb.is_visible()):
+            return False
+        await tb.click(timeout=5000)
+        try:
+            current_tb = str(await tb.inner_text(timeout=800) or "").strip()
+        except Exception:
+            current_tb = ""
+        if current_tb:
+            await tb.fill("")
+            await page.wait_for_timeout(150)
+        await page.keyboard.type(command, delay=40)
+    except Exception as exc:
+        print(
+            f"[flow-cmd] profile={account_name} cmd={command} type_failed={str(exc)[:140]}",
+            flush=True,
+        )
+        return False
+
+    # Never submit a bare command as a chat message on older layouts.
+    selected = False
+    option_deadline = time.monotonic() + 2.0
+    while time.monotonic() < option_deadline:
+        try:
+            options = page.locator(".cdk-overlay-pane [role='option']")
+            opt_count = await options.count()
+            if not opt_count:
+                options = page.get_by_role("option", name=re.compile(rf"^{re.escape(command)}(?:\s|$)", re.I))
+                opt_count = await options.count()
+            for idx in range(opt_count):
+                opt = options.nth(idx)
+                if not await opt.is_visible():
+                    continue
+                opt_text = " ".join(str(await opt.inner_text(timeout=500) or "").split()).casefold()
+                if command in opt_text:
+                    await opt.click(timeout=3000)
+                    selected = True
+                    break
+            if selected:
+                break
+        except Exception:
+            pass
+        await page.wait_for_timeout(150)
+
+    if not selected:
+        await page.keyboard.press("Escape")
+        if str(await tb.inner_text(timeout=800) or "").strip() == command:
+            await tb.fill("")
+        return False
+
+    wait_deadline = time.monotonic() + 5.0
+    while time.monotonic() < wait_deadline:
+        btn_vis, summary_text, box_text = await _read_prompt_box_state()
+        if btn_vis and _matches_mode(summary_text, box_text):
+            print(
+                f"[flow-cmd] profile={account_name} cmd={command} activated summary={summary_text[:80]!r}",
+                flush=True,
+            )
+            return True
+        await page.wait_for_timeout(200)
+    return False
+
+
+async def _flow_disable_agent_mode(page, *, wait_for_chip: bool = False, account_name: str = "") -> bool:
     """Keep Flow in manual mode without toggling an already unchecked chip."""
     button = page.locator("xpath=//flow-agent-mode-toggle-chip/button").first
+    active_button = button
+    fallback_button = None
     if wait_for_chip:
         from patchright.async_api import TimeoutError as PlaywrightTimeoutError
 
         try:
             await button.wait_for(state="visible", timeout=5000)
         except PlaywrightTimeoutError:
-            # Older Flow layouts do not expose the Agent toggle.
-            print(f"[flow-agent] profile={account_name} state=unavailable url={page.url}", flush=True)
-            return
+            try:
+                fallback_button = page.locator(
+                    "flow-base-prompt-box button[aria-label*='Tác nhân' i], "
+                    "flow-base-prompt-box button[aria-label*='Agent mode' i], "
+                    "flow-base-prompt-box button[aria-label*='Agent' i]:not([aria-label*='settings' i]):not([aria-label*='cài đặt' i])"
+                ).first
+                if await fallback_button.count() == 1 and (await fallback_button.is_visible()) is True:
+                    active_button = fallback_button
+                else:
+                    # Older Flow layouts do not expose the Agent toggle.
+                    print(f"[flow-agent] profile={account_name} state=unavailable url={page.url}", flush=True)
+                    return False
+            except Exception:
+                print(f"[flow-agent] profile={account_name} state=unavailable url={page.url}", flush=True)
+                return False
     checked = page.locator(
-        "xpath=//flow-agent-mode-toggle-chip/button[contains(@class, 'agent-mode-chip-checked')]"
+        "xpath=//flow-agent-mode-toggle-chip/button[contains(@class, 'agent-mode-chip-checked') "
+        "or @aria-pressed='true' or @aria-checked='true']"
     )
-    if not await checked.count():
+    is_checked = bool(await checked.count())
+    use_fallback_checked = False
+    if not is_checked and fallback_button is not None and active_button is fallback_button:
+        try:
+            pressed = str(await active_button.get_attribute("aria-pressed") or "").casefold()
+            aria_checked = str(await active_button.get_attribute("aria-checked") or "").casefold()
+            cls = str(await active_button.get_attribute("class") or "").casefold()
+            if pressed == "true" or aria_checked == "true" or "checked" in cls or "selected" in cls:
+                is_checked = True
+                use_fallback_checked = True
+        except Exception:
+            pass
+    if not is_checked:
         if wait_for_chip:
             print(f"[flow-agent] profile={account_name} before=off after=off url={page.url}", flush=True)
-        return
+        return True
     try:
-        await button.click(timeout=5000)
-        await checked.wait_for(state="hidden", timeout=5000)
+        try:
+            await active_button.click(timeout=5000)
+        except Exception:
+            # Retry once with force click in case a transient tooltip/overlay intercepted the click.
+            await active_button.click(timeout=5000, force=True)
+        if not use_fallback_checked:
+            await checked.wait_for(state="hidden", timeout=5000)
+        else:
+            await page.wait_for_timeout(400)
+            pressed = str(await active_button.get_attribute("aria-pressed") or "").casefold()
+            aria_checked = str(await active_button.get_attribute("aria-checked") or "").casefold()
+            if pressed == "true" or aria_checked == "true":
+                raise RuntimeError("Nút Tác nhân vẫn ở trạng thái bật sau khi click tắt")
         print(f"[flow-agent] profile={account_name} before=on after=off url={page.url}", flush=True)
+        return True
     except Exception as exc:
         raise RuntimeError("Không tắt được chế độ Tác nhân/Agent của Google Flow") from exc
 
@@ -9409,6 +10029,7 @@ async def _flow_wait_for_home_ready(
 ) -> tuple[list[str], object | None]:
     """Wait for Flow's home UI to render before choosing or creating a project."""
     last_project_links: list[str] = []
+    switched_to_projects_tab = False
     while True:
         remaining_ms = int((deadline - time.monotonic()) * 1000)
         if remaining_ms <= 0:
@@ -9441,6 +10062,25 @@ async def _flow_wait_for_home_ready(
             raise RuntimeError("Profile Google chưa đăng nhập Flow")
 
         current_project_id = _flow_project_id_from_url(page_url)
+        if not last_project_links and create_button is None and not current_project_id and not switched_to_projects_tab:
+            try:
+                tabs = page.locator("[role='tab']")
+                for idx in range(await tabs.count()):
+                    tab = tabs.nth(idx)
+                    if not await tab.is_visible():
+                        continue
+                    tab_text = " ".join(str(await tab.inner_text(timeout=500) or "").split())
+                    if re.search(r"\b(dự án|projects)\b", tab_text, re.I):
+                        if str(await tab.get_attribute("aria-selected") or "").casefold() != "true":
+                            await tab.click(timeout=3000)
+                            switched_to_projects_tab = True
+                            await page.wait_for_timeout(800)
+                        break
+            except Exception:
+                pass
+            if switched_to_projects_tab:
+                continue
+
         if create_new:
             if create_button is not None:
                 return last_project_links, create_button
@@ -9656,22 +10296,22 @@ async def _flow_labeled_control_in_active_overlay(page, matcher: re.Pattern):
 
 
 async def _flow_prompt_reference_count(page) -> int:
-    try:
-        prompt_box = page.locator("flow-prompt-box").first
-        if await prompt_box.count():
-            ingredient_chips = prompt_box.locator(
-                "flow-ingredient-bar flow-ingredient-chip.reference-ingredient-chip"
-            )
-            chip_count = await ingredient_chips.count()
-            if chip_count:
-                return chip_count
-            generic_chips = prompt_box.locator("flow-ingredient-bar flow-ingredient-chip")
-            chip_count = await generic_chips.count()
-            if chip_count:
-                return chip_count
-            return await prompt_box.locator("img").count()
-    except Exception:
-        pass
+    # Direct commands can mount the ingredient bar outside flow-prompt-box.
+    for selector in ("flow-prompt-box", "flow-base-prompt-box", "flow-ingredient-bar"):
+        try:
+            box = page.locator(selector).first
+            if not await box.count() or not await box.is_visible():
+                continue
+            chips = box.locator("flow-ingredient-chip:visible")
+            count = await chips.count()
+            if count:
+                return count
+            images = "img:visible" if selector != "flow-base-prompt-box" else "flow-ingredient-bar img:visible"
+            count = await box.locator(images).count()
+            if count:
+                return count
+        except Exception:
+            continue
     return 0
 
 
@@ -10201,27 +10841,43 @@ async def _flow_select_uploaded_reference(
 
 async def _flow_find_add_image_control(page):
     add_image = None
-    add_icon = page.locator(
-        'xpath=//flow-add-menu/div/button/mat-icon[text()="add"]'
-    ).first
     try:
-        if await add_icon.is_visible():
-            add_button = add_icon.locator("xpath=ancestor::button[1]")
-            if await add_button.count() and await add_button.is_visible():
-                add_image = add_button
-            else:
-                add_image = add_icon
+        trigger = page.get_by_role("button", name=re.compile(
+            r"add (?:ingredients|components|media|images?|files?) to (?:the )?prompt|"
+            r"thêm (?:thành phần|ảnh|hình ảnh|tệp|nội dung) vào ô nhập", re.I
+        )).first
+        if await trigger.is_visible() and await trigger.is_enabled():
+            return trigger
     except Exception:
         pass
+    for selector in (
+        'xpath=//flow-add-menu/div/button/mat-icon[text()="add"]',
+        'xpath=//flow-base-prompt-box//button[mat-icon[normalize-space(text())="add" or normalize-space(text())="add_photo_alternate" or normalize-space(text())="attach_file" or normalize-space(text())="upload"]]',
+        'flow-base-prompt-box flow-add-menu button',
+        'flow-base-prompt-box button[aria-label*="add" i]',
+        'flow-base-prompt-box button[aria-label*="thêm" i]',
+        'flow-base-prompt-box button[aria-label*="đính kèm" i]',
+        'flow-base-prompt-box button[aria-label*="attach" i]',
+    ):
+        try:
+            candidate = page.locator(selector).first
+            if await candidate.count() and await candidate.is_visible():
+                if selector.endswith('mat-icon[text()="add"]'):
+                    add_button = candidate.locator("xpath=ancestor::button[1]")
+                    if await add_button.count() and await add_button.is_visible():
+                        return add_button
+                return candidate
+        except Exception:
+            continue
     if add_image is None:
         add_image = await _flow_labeled_control(
             page,
-            re.compile(r"add\s+images?|thêm\s+(?:ảnh|hình ảnh)", re.I),
+            re.compile(r"add\s+(?:images?|media|ingredients?)|thêm\s+(?:ảnh|hình ảnh|thành phần|nội dung)|upload|tải\s+lên", re.I),
         )
     if add_image is None:
         add_image = await _flow_labeled_control(
             page,
-            re.compile(r"add components to prompt|thêm thành phần vào ô nhập câu lệnh", re.I),
+            re.compile(r"add (?:ingredients|components) to (?:the )?prompt|thêm thành phần vào ô nhập câu lệnh", re.I),
         )
     return add_image
 
@@ -10262,21 +10918,30 @@ async def _flow_trigger_file_upload(page, paths: list[str]) -> bool:
             if upload_action is None:
                 add_image = await _flow_find_add_image_control(page)
                 if add_image is None:
+                    # Wait briefly for prompt toolbar to finish rendering after mode switches.
+                    retry_deadline = time.monotonic() + 2.5
+                    while add_image is None and time.monotonic() < retry_deadline:
+                        await page.wait_for_timeout(300)
+                        if await _flow_image_file_input(page) is not None:
+                            break
+                        add_image = await _flow_find_add_image_control(page)
+                if add_image is None and await _flow_image_file_input(page) is None:
                     raise RuntimeError("Không tìm thấy nút thêm ảnh tham chiếu trong Google Flow")
-                try:
-                    await add_image.click(timeout=10000)
-                except Exception:
-                    # Some Flow Material overlays report the right menu item as
-                    # visible/enabled while the overlay intercepts pointer targeting.
-                    # Retry only the explicitly identified add control.
-                    if not await add_image.is_visible() or not await add_image.is_enabled():
-                        raise
-                    await add_image.click(force=True, timeout=10000)
-                await page.wait_for_timeout(500)
-                if not chooser_events and await _flow_image_file_input(page) is None:
-                    upload_action = await _flow_labeled_control_in_active_overlay(
-                        page, upload_pattern
-                    )
+                if add_image is not None:
+                    try:
+                        await add_image.click(timeout=10000)
+                    except Exception:
+                        # Some Flow Material overlays report the right menu item as
+                        # visible/enabled while the overlay intercepts pointer targeting.
+                        # Retry only the explicitly identified add control.
+                        if not await add_image.is_visible() or not await add_image.is_enabled():
+                            raise
+                        await add_image.click(force=True, timeout=10000)
+                    await page.wait_for_timeout(500)
+                    if not chooser_events and await _flow_image_file_input(page) is None:
+                        upload_action = await _flow_labeled_control_in_active_overlay(
+                            page, upload_pattern
+                        )
 
             if (
                 not chooser_events
@@ -10329,6 +10994,64 @@ async def _flow_trigger_file_upload(page, paths: list[str]) -> bool:
             page.remove_listener("filechooser", on_file_chooser)
         except Exception:
             pass
+
+
+async def _flow_attach_from_ingredient_picker(page, names: list[str]) -> bool:
+    """Flow Agent uploads assets to the library before attaching them individually."""
+    selector = ".cdk-overlay-container button.asset-item:visible"
+    try:
+        trigger = page.locator("flow-base-prompt-box button.add-menu-trigger").first
+        if not await trigger.is_visible():
+            return False
+    except Exception:
+        return False
+    if await _flow_prompt_reference_count(page):
+        return False  # Never guess which file a partially populated composer holds.
+    # Immediately after upload the open picker may still show placeholders.
+    # Reopen it to load the project library before choosing the first item.
+    if await trigger.get_attribute("aria-expanded") == "true":
+        try:
+            await page.locator(selector).filter(has_text=names[-1]).first.wait_for(
+                state="visible", timeout=6000
+            )
+        except PlaywrightTimeoutError:
+            pass
+        await page.keyboard.press("Escape")
+        await page.wait_for_timeout(400)
+    for index, name in enumerate(names):
+        items = page.locator(selector)
+        # Flow concatenates the filename and localized media badge in textContent.
+        filename = re.compile(
+            r"^\s*(?:image\s*)?" + re.escape(name) + r"\s*(?:Hình ảnh|Image)?\s*$", re.I
+        )
+        item = items.filter(has_text=filename)
+        for _ in range(2):
+            if await trigger.get_attribute("aria-expanded") != "true" and not await items.count():
+                await trigger.click(timeout=5000)
+            try:
+                await item.first.wait_for(state="visible", timeout=12000)
+                break
+            except PlaywrightTimeoutError:
+                await page.keyboard.press("Escape")
+                await page.wait_for_timeout(400)
+        else:
+            if index:
+                raise RuntimeError(f"Google Flow chưa hiển thị ảnh tham chiếu thứ {index + 1} trong thư viện.")
+            return False
+        if await item.count() != 1:
+            raise RuntimeError(f"Google Flow có nhiều tệp trùng tên ảnh tham chiếu thứ {index + 1}.")
+        await item.click(timeout=5000)
+        # The wide picker opens a detail pane. The compact picker attaches
+        # immediately and closes, so never confirm a different active asset.
+        if await _flow_wait_for_prompt_reference_count(page, index + 1, timeout_ms=800) == index:
+            active = page.locator(".cdk-overlay-container button.asset-item-active:visible")
+            confirm = page.locator('.cdk-overlay-container button[class*="detail-add-to-"]:visible')
+            if await active.filter(has_text=filename).count() == 1 and await confirm.count() == 1:
+                await confirm.click(timeout=5000)
+        count = await _flow_wait_for_prompt_reference_count(page, index + 1, timeout_ms=5000)
+        if count != index + 1:
+            raise RuntimeError(f"Google Flow gắn {count}/{len(names)} ảnh, chưa xác nhận đúng thứ tự.")
+    return True
 
 
 async def _flow_attach_reference_images(
@@ -10384,6 +11107,8 @@ async def _flow_attach_reference_images(
             last_count = current_count
 
         if await _flow_prompt_reference_count(page) < len(paths):
+            if await _flow_attach_from_ingredient_picker(page, names):
+                return await _flow_image_sources(page, include_unloaded=True) - before_sources
             _, missing = await _flow_wait_for_reference_assets_status(
                 page,
                 names,
@@ -10418,7 +11143,7 @@ async def _flow_attach_reference_images(
                 step_pause=step_pause,
             )
 
-    attached_count = await _flow_prompt_reference_count(page)
+    attached_count = await _flow_wait_for_prompt_reference_count(page, len(paths), timeout_ms=5000)
     if attached_count < len(paths):
         raise RuntimeError(
             f"Google Flow chỉ gắn {attached_count}/{len(paths)} ảnh tham chiếu vào prompt"
@@ -10601,6 +11326,126 @@ async def _flow_click_send_button(page, send_button, prompt: str = "") -> None:
             raise
 
 
+async def _flow_start_project_chat(page, project_id: str) -> bool:
+    """Initialize only an empty Agent chat/project. Do not retry an uncertain send."""
+    parsed_path = urlparse(str(page.url)).path.rstrip("/")
+    chat_prefix = f"/project/{project_id}/chat/"
+    on_new_chat = parsed_path == chat_prefix + "new"
+    on_empty_project = parsed_path == f"/project/{project_id}"
+    if not on_new_chat and not on_empty_project:
+        return False
+    box = page.locator("flow-base-prompt-box")
+    agent = box.locator("button[aria-label*='Agent settings' i], button[aria-label*='cài đặt tác nhân' i]").first
+    has_agent_settings = False
+    try:
+        has_agent_settings = bool(await agent.is_visible())
+    except Exception:
+        has_agent_settings = False
+    if on_empty_project and not has_agent_settings:
+        # Only bootstrap a bare project URL if there is no manual settings trigger yet.
+        try:
+            settings_btn = box.locator("button.settings-trigger-button").first
+            if await settings_btn.is_visible():
+                return False
+        except Exception:
+            pass
+    elif not has_agent_settings:
+        return False
+    editor = box.locator("[role='textbox'], [contenteditable='true']").first
+    if not await editor.is_visible() or (await editor.inner_text()).strip():
+        return False
+    if await _flow_prompt_reference_count(page):
+        return False
+    await editor.fill("Reply only OK. Do not generate media.", timeout=5000)
+    send = await _flow_find_send_button(page)
+    if send is None:
+        await editor.fill("")
+        return False
+    try:
+        await send.click(timeout=7000)
+    except Exception:
+        # Dismiss transient Angular backdrop / walkthrough overlays that can intercept pointer events.
+        try:
+            await _flow_dismiss_walkthrough(page)
+            await page.keyboard.press("Escape")
+            await page.wait_for_timeout(300)
+        except Exception:
+            pass
+        try:
+            await send.click(timeout=7000, force=True)
+        except Exception:
+            eval_fn = getattr(send, "evaluate", None)
+            if callable(eval_fn):
+                await eval_fn("el => el.click()")
+            else:
+                raise
+    try:
+        await page.wait_for_url(
+            re.compile(
+                r"^https://flow\.google\.com"
+                + re.escape(chat_prefix)
+                + r"[a-f0-9-]{20,40}/?(?:[?#].*)?$"
+            ),
+            timeout=25000,
+        )
+        await editor.wait_for(state="visible", timeout=10000)
+        await page.wait_for_function(
+            """() => {
+              const box = document.querySelector('flow-base-prompt-box');
+              const editor = box?.querySelector('[role=textbox], [contenteditable=true]');
+              return editor && !editor.innerText.trim() &&
+                !box.querySelector('button[aria-label*="Stop" i], button[aria-label*="Dừng" i]');
+            }""", timeout=25000)
+    except PlaywrightTimeoutError as exc:
+        # On newer Flow layouts, sending a message from /project/{id} may stay on
+        # /project/{id} while exposing the Agent toggle chip or manual settings trigger.
+        if on_empty_project:
+            try:
+                chip = page.locator("xpath=//flow-agent-mode-toggle-chip/button").first
+                settings_btn = box.locator("button.settings-trigger-button").first
+                if await chip.is_visible() or await settings_btn.is_visible():
+                    return True
+            except Exception:
+                pass
+        raise RuntimeError("Flow chưa xác nhận mở chat trong dự án, chưa gửi prompt tạo nội dung.") from exc
+    return True
+
+
+async def _flow_prepare_manual_generation(page, project_id, media_type, account_name, has_references):
+    """Prefer manual mode, then direct commands on chat-only layouts."""
+    for attempt in range(2):
+        await _flow_dismiss_walkthrough(page)
+        has_toggle = await _flow_disable_agent_mode(
+            page, wait_for_chip=True, account_name=account_name
+        )
+        if has_toggle:
+            return
+        if not attempt and await _flow_start_project_chat(page, project_id):
+            if await _flow_disable_agent_mode(page, wait_for_chip=True, account_name=account_name):
+                return
+        direct = await _flow_activate_direct_command(page, media_type, account_name=account_name)
+        path = urlparse(str(page.url)).path.rstrip("/")
+        on_new_chat = path.endswith("/chat/new")
+        if attempt or not on_new_chat or _flow_project_id_from_url(page.url) != project_id:
+            if not direct and "/chat/" in path:
+                raise RuntimeError(
+                    f"Flow chưa xác nhận chế độ /{media_type}. Đã dừng trước khi gửi prompt."
+                )
+            return
+        if direct and not has_references:
+            return
+        if direct:
+            # The project grid can provide the upload sidebar even without the chat button.
+            if await _flow_find_add_image_control(page) is not None:
+                return
+            if await page.locator("button.sidebar-upload-btn").last.is_visible():
+                return
+        await page.goto(f"https://flow.google.com/project/{project_id}",
+                        wait_until="domcontentloaded", timeout=60000)
+        if _flow_project_id_from_url(page.url) != project_id:
+            raise RuntimeError("Không mở lại được đúng dự án Flow để cấu hình tạo trực tiếp.")
+
+
 async def _flow_submit_job(page, row: dict) -> tuple[object, set[str], str, set[str], set[tuple[str, int]], list[int]]:
     preferred_project_id = str(row.get("project_id") or "").strip()
     project_id = await _flow_open_or_create_project(
@@ -10609,9 +11454,6 @@ async def _flow_submit_job(page, row: dict) -> tuple[object, set[str], str, set[
         str(row.get("account") or ""),
         create_new=not preferred_project_id,
     )
-    await _flow_disable_agent_mode(
-        page, wait_for_chip=True, account_name=str(row.get("account") or "")
-    )
     if project_id != preferred_project_id:
         flow_batch_store.update(str(row.get("id") or ""), project_id=project_id)
 
@@ -10619,6 +11461,9 @@ async def _flow_submit_job(page, row: dict) -> tuple[object, set[str], str, set[
 
     media_type = str(row.get("media_type") or "image")
     is_video = media_type == "video"
+    await _flow_prepare_manual_generation(
+        page, project_id, media_type, str(row.get("account") or ""), bool(row.get("reference_images"))
+    )
     if is_video:
         await _flow_video_step_pause(page)
     reference_mode_selected = False
@@ -10638,7 +11483,7 @@ async def _flow_submit_job(page, row: dict) -> tuple[object, set[str], str, set[
     else:
         await _flow_configure_generation(
             page,
-            str(row.get("model") or "flow-nano-banana-2-1"),
+            str(row.get("model") or "flow-nano-banana-3"),
             str(row.get("ratio") or "16:9"),
         )
     reference_root = None
@@ -10759,6 +11604,11 @@ async def _flow_submit_job(page, row: dict) -> tuple[object, set[str], str, set[
     else:
         await page.wait_for_timeout(1200)
     await _flow_raise_if_credit_exhausted(page, str(row.get("prompt") or ""))
+    immediate_code, immediate_excerpt = await _flow_new_generation_failure_classified(
+        page, str(row.get("prompt") or ""), before_generation_failures
+    )
+    if immediate_code:
+        raise FlowGenerationFailureError(immediate_code, immediate_excerpt)
     return (
         page,
         before_sources,
@@ -10812,7 +11662,11 @@ async def _flow_open_poll_only_job(
         project_id,
         set(),
         before_video_cards,
-        [0] * len(_FLOW_VIDEO_GENERATION_FAILURE_PATTERNS),
+        [0] * (
+            len(_FLOW_VIDEO_GENERATION_FAILURE_PATTERNS)
+            + len(_FLOW_GENERATION_BLOCKED_PATTERNS)
+            + len(_FLOW_RATE_LIMITED_PATTERNS)
+        ),
     )
 
 
@@ -10887,7 +11741,7 @@ async def _handle_flow_credit_exhaustion(account_name: str, task_id: str):
 
     # Jobs that have not been submitted can be transferred without risking a
     # duplicate render. Keep them moving when another eligible Flow profile exists.
-    queued_rows = flow_batch_store.queued_for_account(account_name, limit=5)
+    queued_rows = flow_batch_store.queued_for_account(account_name, limit=None)
     for queued in queued_rows:
         queued_id = str(queued.get("id") or "").strip()
         if not queued_id:
@@ -10919,21 +11773,46 @@ async def _handle_flow_credit_exhaustion(account_name: str, task_id: str):
         _schedule_flow_profile(target_name)
 
 
-async def _handle_flow_video_generation_failure(
+async def _handle_flow_generation_failure(
     account_name: str,
     task_id: str,
     provider_message: str,
+    *,
+    failure_code: str = "FLOW_GENERATION_REFUSED",
+    media_type: str = "video",
 ) -> bool:
-    """Retry an explicit Flow video failure once on another enabled profile."""
+    """Handle blocked, rate-limited, or refused Flow image/video generation."""
     account_name = str(account_name or "").strip()
     task_id = str(task_id or "").strip()
+    normalized_code = str(failure_code or "FLOW_GENERATION_REFUSED").strip().upper()
+    media_label = "video" if media_type == "video" else "ảnh"
     current = flow_batch_store.get(task_id) if task_id else None
     if (
         not current
-        or str(current.get("media_type") or "") != "video"
-        or str(current.get("status") or "") != "processing"
+        or str(current.get("status") or "") not in {"submitting", "processing"}
         or str(current.get("result_url") or "")
     ):
+        return False
+
+    # Safety / policy blocks are prompt- or media-specific: stop immediately with
+    # a clear Vietnamese explanation instead of retrying or waiting until timeout.
+    if normalized_code == "FLOW_GENERATION_BLOCKED":
+        error_message = (
+            f"Google Flow đã chặn quá trình tạo {media_label} do chính sách/an toàn. "
+            "Hãy điều chỉnh lại prompt hoặc ảnh tham chiếu rồi thử lại. "
+            f"Thông báo từ Flow: {str(provider_message or 'Nội dung bị chặn.')[:260]}"
+        )
+        flow_batch_store.update(
+            task_id,
+            status="failed",
+            error=error_message[:500],
+            failure_code="FLOW_GENERATION_BLOCKED",
+            finished_at=time.time(),
+        )
+        print(
+            f"[flow-{media_type}] generation blocked task={task_id}: {error_message[:220]}",
+            flush=True,
+        )
         return False
 
     tried = {
@@ -10959,20 +11838,26 @@ async def _handle_flow_video_generation_failure(
                     1,
                     exclude_profile_names=tried,
                 )[0]
+                retry_reason = (
+                    "giới hạn tốc độ/quá tải"
+                    if normalized_code == "FLOW_RATE_LIMITED"
+                    else f"tạo {media_label} không thành công"
+                )
                 retry_note = (
-                    "Google Flow báo video không thành công trên profile trước; "
+                    f"Google Flow báo {retry_reason} trên profile trước; "
                     "đang thử lại một lần trên profile Flow khác."
                 )
-                retried = flow_batch_store.retry_after_video_generation_failure(
+                retried = flow_batch_store.retry_after_generation_failure(
                     task_id,
                     account_name,
                     retry_account,
                     retry_email,
                     retry_note,
+                    media_type=media_type,
                 )
             if retried:
                 print(
-                    f"[flow-video] generation refused task={task_id}; "
+                    f"[flow-{media_type}] code={normalized_code} task={task_id}; "
                     f"retrying once on another profile ({account_name} -> {retry_account}): "
                     f"{str(provider_message or '')[:180]}",
                     flush=True,
@@ -10987,16 +11872,20 @@ async def _handle_flow_video_generation_failure(
         retry_detail = "Job đã dùng hết một lần chuyển profile tự động."
 
     latest = flow_batch_store.get(task_id) or current
-    if latest.get("status") != "processing":
+    if latest.get("status") not in {"submitting", "processing"}:
         return False
+    if normalized_code == "FLOW_RATE_LIMITED":
+        prefix = f"Google Flow tạm giới hạn yêu cầu tạo {media_label}"
+    else:
+        prefix = f"Google Flow từ chối tạo {media_label}"
     if retry_count >= 1:
         error_message = (
-            "Google Flow từ chối tạo video sau hai lần thử trên hai profile. "
-            f"Flow báo: {str(provider_message or 'Tạo video không thành công.')[:260]}"
+            f"{prefix} sau hai lần thử trên hai profile. "
+            f"Flow báo: {str(provider_message or f'Tạo {media_label} không thành công.')[:260]}"
         )
     else:
         error_message = (
-            "Google Flow báo tạo video không thành công. Không thể thử lại trên profile Flow khác. "
+            f"Google Flow báo tạo {media_label} không thành công. Không thể thử lại trên profile Flow khác. "
             f"{retry_detail or 'Không tìm thấy profile khác phù hợp.'} "
             f"Thông báo từ Flow: {str(provider_message or '')[:180]}"
         )
@@ -11004,15 +11893,30 @@ async def _handle_flow_video_generation_failure(
         task_id,
         status="failed",
         error=error_message[:500],
-        failure_code="FLOW_GENERATION_REFUSED",
+        failure_code=normalized_code,
         finished_at=time.time(),
     )
     print(
-        f"[flow-video] generation refused task={task_id}; no further profile retry: "
+        f"[flow-{media_type}] code={normalized_code} task={task_id}; no further profile retry: "
         f"{error_message[:220]}",
         flush=True,
     )
     return False
+
+
+async def _handle_flow_video_generation_failure(
+    account_name: str,
+    task_id: str,
+    provider_message: str,
+) -> bool:
+    """Retry an explicit Flow video failure once on another enabled profile."""
+    return await _handle_flow_generation_failure(
+        account_name,
+        task_id,
+        provider_message,
+        failure_code="FLOW_GENERATION_REFUSED",
+        media_type="video",
+    )
 
 
 def _fail_polling_flow_jobs_for_missing_profile(
@@ -11044,6 +11948,7 @@ async def _run_flow_profile(account_name: str):
         account_lock = pool.account_lock(account_name)
         manager = None
         context = None
+        worker_session = None
         acquired_profile_lock = False
         pages: dict[str, dict] = {}
         project_baselines: dict[tuple[str, str], set[str]] = {}
@@ -11076,11 +11981,15 @@ async def _run_flow_profile(account_name: str):
                 or account_lock.locked()
                 or account_name in pool._polling_accounts
             ):
+                if not flow_batch_store.has_pending_for_account(account_name):
+                    return
                 if time.monotonic() - wait_started > 1800:
                     raise RuntimeError("Profile Flow đang được dùng quá lâu; job đã hết thời gian chờ")
                 await asyncio.sleep(1)
             await account_lock.acquire()
             acquired_profile_lock = True
+            if not flow_batch_store.has_pending_for_account(account_name):
+                return
             async with FLOW_BATCH_SELECTION_LOCK:
                 ineligible = await asyncio.to_thread(
                     _reject_queued_flow_jobs_for_ineligible_profile,
@@ -11101,7 +12010,11 @@ async def _run_flow_profile(account_name: str):
                     or not flow_batch_store.polling_for_account(account_name, limit=1)
                 ):
                     return
-            proxy = await asyncio.to_thread(pool.proxy_for_account, account_name)
+            proxy = await _run_slow_io(pool.proxy_for_account, account_name)
+            try:
+                proxy_metadata = await _run_fast(pool.proxy_manager.account_public, account_name)
+            except Exception:
+                proxy_metadata = {}
             manager = await async_playwright().start()
             startup_url = "https://flow.google.com/"
             context = await launch_account_context(
@@ -11115,11 +12028,26 @@ async def _run_flow_profile(account_name: str):
                 initial_url=startup_url,
                 initial_url_timeout_ms=FLOW_PROFILE_START_TIMEOUT_MS,
             )
+            worker_session = {
+                "context": context,
+                "playwright": manager,
+                "lock": account_lock,
+                "opened_at": time.time(),
+                "proxy_metadata": proxy_metadata,
+                "queue_job_pages": {},
+                "keep_open_for_inspection": False,
+                "closing": False,
+            }
+            async with OPEN_PROFILE_GUARD:
+                FLOW_ACTIVE_PROFILE_SESSIONS[account_name] = worker_session
 
             def _take_or_create_page_needs_nav():
                 used_page_ids = {
                     id(state.get("page")) for state in pages.values()
                     if state.get("page") is not None
+                } | {
+                    id(inspected) for inspected in worker_session["queue_job_pages"].values()
+                    if inspected is not None and not inspected.is_closed()
                 }
                 available_pages = [
                     candidate for candidate in context.pages
@@ -11269,6 +12197,23 @@ async def _run_flow_profile(account_name: str):
                         project_key = (project_id, media_type)
                         baseline = project_baselines.setdefault(project_key, before_sources)
                         chat_url = f"https://flow.google.com/project/{project_id}"
+                        updated = flow_batch_store.update(
+                            task_id,
+                            project_id=project_id,
+                            status="processing",
+                            submission_state="polling",
+                            poll_before_sources=sorted(before_sources),
+                            poll_before_video_cards=[
+                                [str(key), int(occ)]
+                                for key, occ in sorted(before_video_cards)
+                            ],
+                        )
+                        if not updated or updated.get("status") != "processing":
+                            try:
+                                await page.close()
+                            except Exception:
+                                pass
+                            continue
                         claimed_project_results[project_key].update(reference_sources)
                         pages[task_id] = {
                             "page": page,
@@ -11281,27 +12226,25 @@ async def _run_flow_profile(account_name: str):
                             "before_generation_failures": before_generation_failures,
                             "poll_only": False,
                         }
-                        flow_batch_store.update(
-                            task_id,
-                            project_id=project_id,
-                            status="processing",
-                            submission_state="polling",
-                            poll_before_sources=sorted(before_sources),
-                            poll_before_video_cards=[
-                                [str(key), int(occ)]
-                                for key, occ in sorted(before_video_cards)
-                            ],
-                        )
                     except Exception as exc:
                         if "chưa đăng nhập Flow" in str(exc):
                             pool.set_flow_login_status(account_name, False)
                         if isinstance(exc, FlowCreditExhaustedError):
                             await _handle_flow_credit_exhaustion(account_name, task_id)
+                        elif isinstance(exc, FlowGenerationFailureError):
+                            await _handle_flow_generation_failure(
+                                account_name,
+                                task_id,
+                                exc.provider_message,
+                                failure_code=exc.failure_code,
+                                media_type=str(current.get("media_type") or "image"),
+                            )
                         else:
                             flow_batch_store.update(
                                 task_id,
                                 status="failed",
                                 error=_format_flow_error(exc),
+                                failure_code=_classify_flow_exception_code(exc),
                                 finished_at=time.time(),
                             )
                         try:
@@ -11339,7 +12282,7 @@ async def _run_flow_profile(account_name: str):
                                 continue
                             try:
                                 download_result = download_task.result()
-                                flow_batch_store.update(
+                                updated = flow_batch_store.update(
                                     task_id,
                                     status="completed",
                                     result_url=download_result["result_url"],
@@ -11347,12 +12290,27 @@ async def _run_flow_profile(account_name: str):
                                     error="",
                                     finished_at=time.time(),
                                 )
-                                print(
-                                    f"[flow-video] 1080p download verified task={task_id} "
-                                    f"size={download_result['width']}x{download_result['height']}",
-                                    flush=True,
-                                )
+                                if updated is None:
+                                    _unlink_flow_result_file({
+                                        "id": task_id,
+                                        "media_type": "video",
+                                        "result_url": download_result["result_url"],
+                                    })
+                                elif updated.get("status") == "completed":
+                                    print(
+                                        f"[flow-video] 1080p download verified task={task_id} "
+                                        f"size={download_result['width']}x{download_result['height']}",
+                                        flush=True,
+                                    )
                             except Exception as download_error:
+                                latest_row = flow_batch_store.get(task_id)
+                                if (
+                                    not latest_row
+                                    or latest_row.get("status") not in {"submitting", "processing", "downloading"}
+                                ):
+                                    await state["page"].close()
+                                    pages.pop(task_id, None)
+                                    continue
                                 result_source = str(state.get("result_source") or "")
                                 card = state.get("result_card")
                                 if not result_source and card is not None:
@@ -11375,7 +12333,7 @@ async def _run_flow_profile(account_name: str):
                                     error_message += ". Đã giữ bản gốc 720p để xem hoặc tải."
                                 else:
                                     error_message += ". Không lấy được bản gốc 720p dự phòng."
-                                flow_batch_store.update(
+                                updated = flow_batch_store.update(
                                     task_id,
                                     status="failed",
                                     result_url=fallback_url,
@@ -11383,6 +12341,12 @@ async def _run_flow_profile(account_name: str):
                                     error=error_message[:500],
                                     finished_at=time.time(),
                                 )
+                                if updated is None and fallback_url:
+                                    _unlink_flow_result_file({
+                                        "id": task_id,
+                                        "media_type": "video",
+                                        "result_url": fallback_url,
+                                    })
                             await state["page"].close()
                             pages.pop(task_id, None)
                             continue
@@ -11465,7 +12429,7 @@ async def _run_flow_profile(account_name: str):
                                 raise RuntimeError(
                                     "Google Flow đã tạo ảnh nhưng Gateway không lưu được file kết quả ổn định."
                                 )
-                            flow_batch_store.update(
+                            updated = flow_batch_store.update(
                                 task_id,
                                 status="completed",
                                 result_url=result_url,
@@ -11473,6 +12437,12 @@ async def _run_flow_profile(account_name: str):
                                 error="",
                                 finished_at=time.time(),
                             )
+                            if updated is None:
+                                _unlink_flow_result_file({
+                                    "id": task_id,
+                                    "media_type": "image",
+                                    "result_url": result_url,
+                                })
                             await state["page"].close()
                             pages.pop(task_id, None)
                             continue
@@ -11480,40 +12450,41 @@ async def _run_flow_profile(account_name: str):
                             await _flow_raise_if_credit_exhausted(
                                 state["page"], str(current.get("prompt") or "")
                             )
-                        generation_failure = await _flow_new_video_generation_failure(
+                        failure_code, generation_failure = await _flow_new_generation_failure_classified(
                             state["page"],
                             str(current.get("prompt") or ""),
                             state.get("before_generation_failures"),
                         )
                         if generation_failure:
-                            if media_type == "video":
-                                if state.get("poll_only"):
-                                    flow_batch_store.update(
-                                        task_id,
-                                        status="failed",
-                                        error=(
-                                            "Google Flow báo tạo video không thành công: "
-                                            f"{str(generation_failure or '')[:320]}"
-                                        )[:500],
-                                        failure_code="FLOW_GENERATION_REFUSED",
-                                        finished_at=time.time(),
+                            resolved_code = failure_code or "FLOW_GENERATION_REFUSED"
+                            if state.get("poll_only") or resolved_code == "FLOW_GENERATION_BLOCKED":
+                                if resolved_code == "FLOW_GENERATION_BLOCKED":
+                                    media_label = "video" if media_type == "video" else "ảnh"
+                                    error_msg = (
+                                        f"Google Flow đã chặn quá trình tạo {media_label} do chính sách/an toàn. "
+                                        "Hãy điều chỉnh lại prompt hoặc ảnh tham chiếu rồi thử lại. "
+                                        f"Thông báo từ Flow: {str(generation_failure or '')[:260]}"
                                     )
                                 else:
-                                    await _handle_flow_video_generation_failure(
-                                        account_name,
-                                        task_id,
-                                        generation_failure,
+                                    media_label = "video" if media_type == "video" else "ảnh"
+                                    error_msg = (
+                                        f"Google Flow báo tạo {media_label} không thành công: "
+                                        f"{str(generation_failure or '')[:320]}"
                                     )
-                            else:
                                 flow_batch_store.update(
                                     task_id,
                                     status="failed",
-                                    error=(
-                                        "Google Flow báo tạo ảnh không thành công: "
-                                        f"{str(generation_failure or '')[:320]}"
-                                    )[:500],
-                                    failure_code="FLOW_GENERATION_REFUSED",
+                                    error=error_msg[:500],
+                                    failure_code=resolved_code,
                                     finished_at=time.time(),
+                                )
+                            else:
+                                await _handle_flow_generation_failure(
+                                    account_name,
+                                    task_id,
+                                    generation_failure,
+                                    failure_code=resolved_code,
+                                    media_type=media_type,
                                 )
                             try:
                                 await state["page"].close()
@@ -11521,13 +12492,13 @@ async def _run_flow_profile(account_name: str):
                                 pass
                             pages.pop(task_id, None)
                             continue
-                        timeout_seconds = 900 if media_type == "video" else 600
+                        timeout_seconds = FLOW_VIDEO_POLL_TIMEOUT_SEC if media_type == "video" else 600
                         if time.monotonic() - float(state["started_at"]) > timeout_seconds:
                             flow_batch_store.update(
                                 task_id,
                                 status="failed",
                                 error=(
-                                    "Chưa xác định được video mới có thể tải trong Flow sau 15 phút. Mở dự án Flow để kiểm tra trước khi gửi lại."
+                                    "Chưa xác định được video mới có thể tải trong Flow sau 10 phút. Mở dự án Flow để kiểm tra trước khi gửi lại."
                                     if media_type == "video"
                                     else "Google Flow chưa tạo ảnh sau 10 phút. Mở dự án để kiểm tra trạng thái trước khi gửi lại."
                                 ),
@@ -11538,12 +12509,20 @@ async def _run_flow_profile(account_name: str):
                     except Exception as exc:
                         if isinstance(exc, FlowCreditExhaustedError) and not state.get("poll_only"):
                             await _handle_flow_credit_exhaustion(account_name, task_id)
+                        elif isinstance(exc, FlowGenerationFailureError) and not state.get("poll_only"):
+                            await _handle_flow_generation_failure(
+                                account_name,
+                                task_id,
+                                exc.provider_message,
+                                failure_code=exc.failure_code,
+                                media_type=str(state.get("media_type") or "image"),
+                            )
                         else:
                             flow_batch_store.update(
                                 task_id,
                                 status="failed",
                                 error=(str(exc) or "Không thể đọc kết quả Google Flow")[:500],
-                                failure_code=getattr(exc, "failure_code", ""),
+                                failure_code=_classify_flow_exception_code(exc),
                                 finished_at=time.time(),
                             )
                         try:
@@ -11577,10 +12556,57 @@ async def _run_flow_profile(account_name: str):
                         await asyncio.gather(download_task, return_exceptions=True)
                     except Exception:
                         pass
-                try:
-                    await state["page"].close()
-                except Exception:
-                    pass
+            inspected_pages = {}
+            async with OPEN_PROFILE_GUARD:
+                if worker_session is not None:
+                    worker_session["closing"] = True
+                    if FLOW_ACTIVE_PROFILE_SESSIONS.get(account_name) is worker_session:
+                        FLOW_ACTIVE_PROFILE_SESSIONS.pop(account_name, None)
+                    inspected_pages = {
+                        key: page
+                        for key, page in worker_session["queue_job_pages"].items()
+                        if page is not None and not page.is_closed()
+                    }
+                inspected_page_ids = {id(page) for page in inspected_pages.values()}
+                for state in pages.values():
+                    page = state.get("page")
+                    if page is not None and id(page) not in inspected_page_ids:
+                        try:
+                            await page.close()
+                        except Exception:
+                            pass
+                if (
+                    context is not None
+                    and worker_session is not None
+                    and worker_session.get("keep_open_for_inspection")
+                    and inspected_pages
+                    and account_name not in OPEN_PROFILE_SESSIONS
+                ):
+                    meta = worker_session.get("proxy_metadata") or {}
+                    promoted = {
+                        "context": context,
+                        "playwright": manager,
+                        "lock": account_lock,
+                        "lock_acquired": acquired_profile_lock,
+                        "opened_at": worker_session["opened_at"],
+                        "extension_loaded": False,
+                        "service_target": "flow",
+                        "sync_targets": (),
+                        "verify_on_close": False,
+                        "proxy_id": meta.get("proxy_id"),
+                        "proxy_name": meta.get("proxy_name", "Global mặc định"),
+                        "proxy_status": meta.get("proxy_status", "default"),
+                        "dola_navigation_ok": None,
+                        "dola_navigation_error": "",
+                        "service_navigation_error": "",
+                        "queue_job_pages": inspected_pages,
+                    }
+                    OPEN_PROFILE_SESSIONS[account_name] = promoted
+                    context.on("close", lambda *_args: _schedule_open_profile_cleanup(account_name, promoted))
+                    promoted["watch_task"] = asyncio.create_task(_watch_open_profile(account_name, promoted))
+                    context = None
+                    manager = None
+                    acquired_profile_lock = False
             if context is not None:
                 try:
                     await context.close()
@@ -11666,19 +12692,13 @@ async def _enqueue_flow_image(
             "project_id": "",
             "reference_images": reference_images,
             "reference_image_names": reference_image_names,
-            "billing_reservation_id": body.billing_reservation_id or "",
-            "billing_job_id": body.billing_job_id or "",
-            "billing_quantity": body.billing_quantity,
-            "billing_chargeable": body.billing_chargeable,
+            "billing_reservation_id": "",
+            "billing_job_id": "",
+            "billing_quantity": 0,
+            "billing_chargeable": False,
         }]
         _ensure_gateway_job_intake_open()
-        try:
-            created = flow_batch_store.create_many(
-                rows,
-                max_active_per_account=FLOW_MAX_ACTIVE_PER_PROFILE,
-            )
-        except FlowProfileCapacityError as exc:
-            raise HTTPException(429, str(exc)) from exc
+        created = flow_batch_store.create_many(rows)
     if owner_id and normalized_owner_email:
         store.set_owner_email(owner_id, normalized_owner_email)
     for account_name in dict.fromkeys(str(row.get("account") or "") for row in created):
@@ -11745,19 +12765,13 @@ async def _enqueue_flow_video(
             "reference_images": reference_images,
             "reference_image_names": reference_image_names,
             "reference_mode": body.reference_mode,
-            "billing_reservation_id": body.billing_reservation_id or "",
-            "billing_job_id": body.billing_job_id or "",
-            "billing_quantity": body.billing_quantity,
-            "billing_chargeable": body.billing_chargeable,
+            "billing_reservation_id": "",
+            "billing_job_id": "",
+            "billing_quantity": 0,
+            "billing_chargeable": False,
         }
         _ensure_gateway_job_intake_open()
-        try:
-            created = flow_batch_store.create_many(
-                [row],
-                max_active_per_account=FLOW_MAX_ACTIVE_PER_PROFILE,
-            )
-        except FlowProfileCapacityError as exc:
-            raise HTTPException(429, str(exc)) from exc
+        created = flow_batch_store.create_many([row])
     if owner_id and normalized_owner_email:
         store.set_owner_email(owner_id, normalized_owner_email)
     _schedule_flow_profile(account_name)
@@ -11872,52 +12886,140 @@ async def get_flow_job(
     )
     if not row:
         raise HTTPException(404, "Flow task not found")
-    billing_status = str(row.get("billing_status") or "")
-    if row.get("billing_reservation_id") and billing_status == "reserved":
-        job_status = str(row.get("status") or "").lower()
-        media_type = str(row.get("media_type") or "image")
-        has_result_file = bool(str(row.get("result_url") or "").strip())
-        outcome = (
-            "succeeded" if job_status == "completed" and has_result_file
-            else "failed" if job_status in {"failed", "cancelled"} or (job_status == "completed" and not has_result_file)
-            else ""
+    return _flow_job_response(row)
+
+
+def _unlink_flow_result_file(row: dict) -> bool:
+    """Remove the local Gateway file belonging to a Flow job when present."""
+    if not row:
+        return False
+    media_type = str(row.get("media_type") or "image")
+    path = _local_flow_video_path(row) if media_type == "video" else _local_flow_image_path(row)
+    if path is None or not path.exists():
+        return False
+    try:
+        path.unlink()
+        return True
+    except OSError:
+        return False
+
+
+async def _delete_flow_job_row(
+    task_id: str,
+    media_type: str,
+    owner_id: str,
+    fallback_row: dict,
+) -> dict:
+    """Delete a terminal Flow job record for owner_id and remove its local file when present."""
+    removed_rows = await asyncio.to_thread(
+        flow_batch_store.delete_terminal, [task_id], media_type, owner_id
+    )
+    if removed_rows:
+        file_deleted = await asyncio.to_thread(_unlink_flow_result_file, removed_rows[0])
+        deleted_row = removed_rows[0]
+    else:
+        latest = await asyncio.to_thread(flow_batch_store.get_for_owner, task_id, owner_id)
+        if latest is not None:
+            return {
+                **_flow_job_response(latest),
+                "ok": True,
+                "cancelled": str(latest.get("status") or "") == "cancelled",
+                "deleted": False,
+                "provider_deleted": False,
+                "file_deleted": False,
+                "message": "Đã huỷ job Flow; giữ lại bản ghi chờ quyết toán credit.",
+            }
+        file_deleted = False
+        deleted_row = fallback_row
+
+    final_status = str(deleted_row.get("status") or "cancelled")
+    return {
+        "ok": True,
+        "id": task_id,
+        "media_type": media_type,
+        "status": final_status,
+        "cancelled": final_status == "cancelled",
+        "deleted": True,
+        "provider_deleted": True,
+        "file_deleted": file_deleted,
+        "message": "Đã huỷ và xoá job Flow.",
+    }
+
+
+@app.post(
+    "/v1/flow/jobs/{task_id}/cancel",
+    tags=["Flow"],
+    summary="Huỷ một job Google Flow",
+    description=(
+        "Dừng một job ảnh hoặc video Google Flow đang chờ/đang tạo thuộc tài khoản API key. "
+        "Truyền `?delete=true` nếu muốn xoá luôn bản ghi và file kết quả sau khi huỷ."
+    ),
+)
+async def cancel_flow_job(
+    task_id: str,
+    delete: bool = False,
+    authorization: str | None = Header(default=None),
+):
+    client = _flow_api_client(authorization)
+    owner_id = client["owner_id"]
+    row = await asyncio.to_thread(flow_batch_store.get_for_owner, task_id, owner_id)
+    if not row:
+        raise HTTPException(404, "Flow task not found")
+
+    media_type = str(row.get("media_type") or "image")
+    current_status = str(row.get("status") or "").lower()
+    if current_status in FlowBatchStore.ACTIVE_STATUSES:
+        await asyncio.to_thread(
+            flow_batch_store.cancel_active,
+            task_id,
+            error="Đã huỷ bởi người dùng qua API",
         )
-        if outcome:
-            try:
-                if media_type == "image":
-                    await settle_image_credit(
-                        token=(x_maivideo_auth_token or "").strip(),
-                        reservation_id=row.get("billing_reservation_id"),
-                        billing_job_id=row.get("billing_job_id"),
-                        quantity=row.get("billing_quantity"),
-                        successful_units=1 if outcome == "succeeded" else 0,
-                        base_url=config.MAIVIDEO_PUBLIC_URL,
-                        outcome=outcome,
-                        reason=row.get("error") or row.get("failure_code") or "Flow không trả về file ảnh thành công",
-                    )
-                else:
-                    await settle_seedance_video_credit(
-                        token=(x_maivideo_auth_token or "").strip(),
-                        reservation_id=row.get("billing_reservation_id"),
-                        billing_job_id=row.get("billing_job_id"),
-                        quantity=row.get("billing_quantity"),
-                        base_url=config.MAIVIDEO_PUBLIC_URL,
-                        outcome=outcome,
-                        reason=row.get("error") or row.get("failure_code") or "Flow không trả về file video thành công",
-                    )
-                billing_status = "committed" if outcome == "succeeded" else "released"
-                row = await asyncio.to_thread(flow_batch_store.set_billing_status, task_id, billing_status) or row
-            except HTTPException:
-                billing_status = "commit_pending" if outcome == "succeeded" else "release_pending"
-    result = _flow_job_response(row)
-    if row.get("billing_reservation_id"):
-        credit_status = {
-            "status": billing_status or "reserved",
-            "units": max(1, int(row.get("billing_quantity") or 1)),
-            "chargeable": bool(row.get("billing_chargeable", 1)),
-        }
-        result["image_credit" if row.get("media_type") == "image" else "seedance_credit"] = credit_status
-    return result
+        row = await asyncio.to_thread(flow_batch_store.get_for_owner, task_id, owner_id) or row
+    elif current_status != "cancelled" and not delete:
+        raise HTTPException(409, "Job Flow đã kết thúc và không thể huỷ.")
+
+    if delete:
+        return await _delete_flow_job_row(task_id, media_type, owner_id, row)
+
+    return {
+        **_flow_job_response(row),
+        "ok": True,
+        "cancelled": True,
+        "deleted": False,
+        "provider_deleted": False,
+        "message": "Đã huỷ job Flow.",
+    }
+
+
+@app.delete(
+    "/v1/flow/jobs/{task_id}",
+    tags=["Flow"],
+    summary="Huỷ và xoá một job Google Flow",
+    description=(
+        "Huỷ job ảnh hoặc video Google Flow nếu đang chờ/đang tạo rồi xoá bản ghi và file cục bộ thuộc tài khoản API key."
+    ),
+)
+async def delete_flow_job(
+    task_id: str,
+    authorization: str | None = Header(default=None),
+):
+    client = _flow_api_client(authorization)
+    owner_id = client["owner_id"]
+    row = await asyncio.to_thread(flow_batch_store.get_for_owner, task_id, owner_id)
+    if not row:
+        raise HTTPException(404, "Flow task not found")
+
+    media_type = str(row.get("media_type") or "image")
+    current_status = str(row.get("status") or "").lower()
+    if current_status in FlowBatchStore.ACTIVE_STATUSES:
+        await asyncio.to_thread(
+            flow_batch_store.cancel_active,
+            task_id,
+            error="Đã huỷ bởi người dùng qua API",
+        )
+        row = await asyncio.to_thread(flow_batch_store.get_for_owner, task_id, owner_id) or row
+
+    return await _delete_flow_job_row(task_id, media_type, owner_id, row)
 
 
 @app.get("/api/admin/images/history")
@@ -11926,6 +13028,9 @@ async def admin_image_history(
     offset: int = 0,
     admin_scope: bool = False,
     owner_filter: str | None = None,
+    provider: str = "all",
+    status: str = "all",
+    search: str = "",
     x_admin_key: str | None = Header(default=None),
     x_dola_owner: str | None = Header(default=None, alias="X-Dola-Owner"),
     x_dola_internal_signature: str | None = Header(default=None, alias="X-Dola-Internal-Signature"),
@@ -11938,9 +13043,26 @@ async def admin_image_history(
     selected_owner = (owner_filter or "").strip().lower() if admin_scope else owner_id
     if admin_scope and selected_owner and selected_owner != "unassigned" and not re.fullmatch(r"[a-f0-9]{64}", selected_owner):
         raise HTTPException(400, "Người dùng không hợp lệ")
-    result = await asyncio.to_thread(read_image_history, flow_batch_store.database_path, selected_owner or None, limit, offset, admin_scope)
+    selected_provider = str(provider or "all").strip().lower()
+    if selected_provider not in {"all", "muse", "flow"}:
+        raise HTTPException(400, "Nguồn lọc ảnh không hợp lệ")
+    selected_status = str(status or "all").strip().lower()
+    if selected_status not in {"all", "active", "completed", "failed", "cancelled"}:
+        raise HTTPException(400, "Trạng thái lọc ảnh không hợp lệ")
+    selected_search = str(search or "").strip()[:200]
+    result = await asyncio.to_thread(
+        read_image_history,
+        flow_batch_store.database_path,
+        selected_owner or None,
+        limit,
+        offset,
+        admin_scope,
+        provider=selected_provider,
+        status=selected_status,
+        search=selected_search,
+    )
     if admin_scope and isinstance(result, dict):
-        result["owner_emails"] = store.owner_email_map()
+        result["owner_emails"] = _cached_owner_email_map()
     return result
 
 
@@ -12041,7 +13163,7 @@ async def _recover_flow_image_preview(row: dict) -> str:
                 raise RuntimeError("Profile Flow đang được sử dụng; hãy thử khôi phục lại sau")
             await account_lock.acquire()
             acquired_account_lock = True
-            proxy = await asyncio.to_thread(pool.proxy_for_account, account_name)
+            proxy = await _run_slow_io(pool.proxy_for_account, account_name)
             manager = await async_playwright().start()
             context = await launch_account_context(
                 manager,
@@ -12291,10 +13413,41 @@ async def admin_flow_video_job_credit_settlement(
     return {"ok": True, "status": updated.get("billing_status") if updated else ""}
 
 
+_VN_TZ = timezone(timedelta(hours=7))
+
+
+def _parse_vn_date_bounds(
+    date_from: str | None,
+    date_to: str | None,
+) -> tuple[float | None, float | None]:
+    created_after: float | None = None
+    created_before: float | None = None
+    raw_from = str(date_from or "").strip()
+    raw_to = str(date_to or "").strip()
+    if raw_from:
+        try:
+            dt = datetime.strptime(raw_from, "%Y-%m-%d").replace(tzinfo=_VN_TZ)
+        except ValueError as exc:
+            raise HTTPException(422, "date_from phải có định dạng YYYY-MM-DD") from exc
+        created_after = dt.timestamp()
+    if raw_to:
+        try:
+            dt = datetime.strptime(raw_to, "%Y-%m-%d").replace(tzinfo=_VN_TZ) + timedelta(days=1)
+        except ValueError as exc:
+            raise HTTPException(422, "date_to phải có định dạng YYYY-MM-DD") from exc
+        created_before = dt.timestamp()
+    return created_after, created_before
+
+
 @app.get("/api/admin/flow/videos/jobs")
 async def admin_flow_video_jobs(
     limit: int = 100,
+    offset: int = 0,
     include_owners: bool = False,
+    compact: bool = False,
+    status: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
     x_admin_key: str | None = Header(default=None),
     x_dola_owner: str | None = Header(default=None, alias="X-Dola-Owner"),
     x_dola_internal_signature: str | None = Header(default=None, alias="X-Dola-Internal-Signature"),
@@ -12303,32 +13456,95 @@ async def admin_flow_video_jobs(
     owner_id = _signed_studio_owner(x_dola_owner, x_dola_internal_signature)
     if x_dola_owner and not owner_id:
         raise HTTPException(403, "Không xác thực được người dùng Dola Studio")
-    email_map = store.owner_email_map()
-    jobs = flow_batch_store.recent(limit, owner_id=owner_id, media_type="video")
-    result = {
-        "jobs": [
-            _flow_job_response(
-                row,
-                include_billing=True,
-                include_owner=True,
-                owner_email_map=email_map,
-            )
-            for row in jobs
-        ],
-        "total": len(jobs),
-    }
-    if include_owners:
-        summaries = flow_batch_store.owner_summaries(media_type="video")
-        result["owners"] = [
-            {
-                "owner_id": item["owner_id"],
-                "count": item["count"],
-                "owner_email": _normalize_owner_email(item.get("owner_email"))
-                or email_map.get(str(item.get("owner_id") or "").lower(), ""),
-            }
-            for item in summaries
-        ]
-    return result
+    created_after, created_before = _parse_vn_date_bounds(date_from, date_to)
+    page_limit = min(max(int(limit or 100), 1), 500)
+    page_offset = max(int(offset or 0), 0)
+
+    def query_flow_jobs():
+        email_map = _cached_owner_email_map()
+        jobs = flow_batch_store.recent(
+            page_limit,
+            owner_id=owner_id,
+            media_type="video",
+            offset=page_offset,
+            status=status,
+            created_after=created_after,
+            created_before=created_before,
+        )
+        total = flow_batch_store.count(
+            owner_id=owner_id,
+            media_type="video",
+            status=status,
+            created_after=created_after,
+            created_before=created_before,
+        )
+        status_counts = flow_batch_store.status_counts(
+            owner_id=owner_id,
+            media_type="video",
+            created_after=created_after,
+            created_before=created_before,
+        )
+        result = {
+            "jobs": [
+                _flow_job_response(
+                    row,
+                    include_billing=True,
+                    include_owner=True,
+                    owner_email_map=email_map,
+                    compact=compact,
+                )
+                for row in jobs
+            ],
+            "total": total,
+            "limit": page_limit,
+            "offset": page_offset,
+            "has_more": page_offset + len(jobs) < total,
+            "status_counts": status_counts,
+        }
+        if include_owners:
+            summaries = flow_batch_store.owner_summaries(media_type="video")
+            result["owners"] = [
+                {
+                    "owner_id": item["owner_id"],
+                    "count": item["count"],
+                    "owner_email": _normalize_owner_email(item.get("owner_email"))
+                    or email_map.get(str(item.get("owner_id") or "").lower(), ""),
+                }
+                for item in summaries
+            ]
+        return result
+
+    return await _run_fast(query_flow_jobs)
+
+
+@app.get("/api/admin/flow/videos/jobs/{task_id}/details")
+async def admin_flow_video_job_details(
+    task_id: str,
+    x_admin_key: str | None = Header(default=None),
+    x_dola_owner: str | None = Header(default=None, alias="X-Dola-Owner"),
+    x_dola_internal_signature: str | None = Header(default=None, alias="X-Dola-Internal-Signature"),
+):
+    """Return full prompt and reference URLs for a Flow video job on demand."""
+    _admin_auth(x_admin_key)
+    owner_id = _signed_studio_owner(x_dola_owner, x_dola_internal_signature)
+    if x_dola_owner and not owner_id:
+        raise HTTPException(403, "Không xác thực được người dùng Dola Studio")
+    if not re.fullmatch(r"[a-f0-9]{32}", task_id):
+        raise HTTPException(404, "Không tìm thấy video Flow")
+    if owner_id:
+        row = await asyncio.to_thread(flow_batch_store.get_for_owner, task_id, owner_id)
+    else:
+        row = await asyncio.to_thread(flow_batch_store.get, task_id)
+    if not row or row.get("media_type") != "video":
+        raise HTTPException(404, "Không tìm thấy video Flow")
+    email_map = await asyncio.to_thread(_cached_owner_email_map)
+    return _flow_job_response(
+        row,
+        include_billing=True,
+        include_owner=True,
+        owner_email_map=email_map,
+        compact=False,
+    )
 
 
 @app.post("/api/admin/flow/videos/jobs/{task_id}/cancel")
@@ -12415,6 +13631,7 @@ async def admin_flow_video_poll_job(
 async def admin_flow_video_jobs_bulk_delete(
     body: FlowVideoBulkDelete,
     x_admin_key: str | None = Header(default=None),
+    x_maivideo_auth_token: str | None = Header(default=None, alias="X-MaiVideo-Auth-Token"),
     x_dola_owner: str | None = Header(default=None, alias="X-Dola-Owner"),
     x_dola_internal_signature: str | None = Header(default=None, alias="X-Dola-Internal-Signature"),
 ):
@@ -12427,8 +13644,41 @@ async def admin_flow_video_jobs_bulk_delete(
     if not ids:
         raise HTTPException(422, "Hãy chọn ít nhất một video Flow")
 
+    allow_unsettled_billing = owner_id is None
+    if owner_id and x_maivideo_auth_token:
+        for task_id in ids:
+            row = await asyncio.to_thread(flow_batch_store.get, task_id)
+            if (
+                not row
+                or row.get("media_type") != "video"
+                or str(row.get("owner_id") or "") != owner_id
+                or row.get("status") not in {"completed", "failed", "cancelled"}
+                or not row.get("billing_reservation_id")
+                or row.get("billing_status") != "reserved"
+            ):
+                continue
+            outcome = "succeeded" if row.get("status") == "completed" else "failed"
+            settlement_status = "committed" if outcome == "succeeded" else "released"
+            try:
+                await settle_seedance_video_credit(
+                    token=x_maivideo_auth_token,
+                    reservation_id=row.get("billing_reservation_id"),
+                    billing_job_id=row.get("billing_job_id") or task_id,
+                    quantity=row.get("billing_quantity") or 1,
+                    successful_units=1 if outcome == "succeeded" else 0,
+                    base_url=config.MAIVIDEO_PUBLIC_URL,
+                    outcome=outcome,
+                )
+                await asyncio.to_thread(flow_batch_store.set_billing_status, task_id, settlement_status)
+            except Exception:
+                continue
+
     removed_rows = await asyncio.to_thread(
-        flow_batch_store.delete_terminal, ids, "video", owner_id
+        flow_batch_store.delete_terminal,
+        ids,
+        "video",
+        owner_id,
+        allow_unsettled_billing=allow_unsettled_billing,
     )
     deleted_ids = {str(row.get("id") or "") for row in removed_rows}
     skipped = []
@@ -12535,7 +13785,7 @@ def _muse_profile_is_eligible(account: dict | None, media_type: str | None = Non
 
 
 def _resolve_muse_profile(account_email: str) -> tuple[str, dict, str]:
-    """Resolve an existing Seedance profile by its stored or Google email."""
+    """Resolve an existing Studio profile by its stored or Google email."""
     email = str(account_email or MUSE_DEFAULT_PROFILE_EMAIL).strip()
     if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
         raise HTTPException(422, "Email profile Muse không hợp lệ")
@@ -12554,20 +13804,47 @@ def _resolve_muse_profile(account_email: str) -> tuple[str, dict, str]:
             alias.append(item)
     matches = exact or alias
     if not matches:
-        raise HTTPException(404, f"Không tìm thấy profile Seedance cho {email}")
+        raise HTTPException(404, f"Không tìm thấy profile cho {email}")
     selected = matches[0]
     if selected.get("muse_enabled") is not True:
         reason = str(selected.get("muse_disabled_reason") or "").strip()
         if reason:
             raise HTTPException(409, f"Điều phối Muse của profile này đã tắt: {reason}")
-        raise HTTPException(409, "Profile này chưa được bật cho Muse tại Tài khoản Seedance")
+        raise HTTPException(409, "Profile này chưa được bật cho Muse tại Tài khoản Muse và Flow")
     if selected.get("muse_login_ok") is False:
-        raise HTTPException(409, "Profile chưa đăng nhập Muse. Hãy dùng Đăng nhập Muse tại Tài khoản Seedance.")
+        raise HTTPException(409, "Profile chưa đăng nhập Muse. Hãy dùng Đăng nhập Muse tại Tài khoản Muse và Flow.")
     return (
         str(selected.get("name") or ""),
         selected,
         str(selected.get("google_email") or selected.get("email") or email),
     )
+
+
+def _muse_video_unavailable_message(accounts: list[dict]) -> str:
+    """Use an absolute estimate so stored job errors remain accurate when polled later."""
+    message = "Hiện tại đã hết tài khoản Muse tạo video. Vui lòng thử lại sau"
+    now = time.time()
+    deadlines = []
+    for account in accounts:
+        if account.get("muse_login_ok") is False:
+            continue
+        until = account.get("muse_video_resume_at")
+        if until is None:
+            until = max(account.get("muse_weekly_until") or 0, account.get("muse_video_cooldown_until") or 0)
+        if until > now:
+            deadlines.append(until)
+    if not deadlines:
+        return message + ". Hiện chưa có thời gian dự kiến mở lại."
+    retry_at = datetime.fromtimestamp(math.ceil(min(deadlines)), timezone(timedelta(hours=7)))
+    return f"{message} {retry_at:%H:%M:%S ngày %d/%m/%Y} (dự kiến, giờ Việt Nam)."
+
+
+def _muse_video_wait_message(accounts: list[dict]) -> str:
+    waiting = [a for a in accounts if (a.get("muse_video_cooldown_until") or 0) > time.time()]
+    if not waiting:
+        return ""
+    first = min(waiting, key=lambda a: a["muse_video_cooldown_until"])
+    return first.get("muse_video_error") or "Đang chờ Muse cấp lại lượt video."
 
 
 def _select_muse_profile(
@@ -12590,18 +13867,14 @@ def _select_muse_profile(
         if _muse_profile_is_eligible(account, media_type)
     ]
     if not accounts:
-        if media_type == "video" and muse_accounts:
-            raise HTTPException(
-                409,
-                "Các profile Muse đang bật đều bị Muse từ chối tạo video hoặc đã tắt video. "
-                "Bật lại Muse video sau khi đổi proxy/khu vực hoặc xác nhận quyền tạo video.",
-            )
+        if media_type == "video":
+            raise HTTPException(409, _muse_video_unavailable_message(all_accounts))
         credit_paused = [
             str(account.get("muse_disabled_reason") or "").strip()
             for account in all_accounts
             if account.get("muse_disabled_reason")
         ]
-        detail = "Không có profile Muse đã đăng nhập trong nhóm đang bật. Hãy dùng Đăng nhập Muse hoặc bật profile tại Tài khoản Seedance."
+        detail = "Không có profile Muse đã đăng nhập trong nhóm đang bật. Hãy dùng Đăng nhập Muse hoặc bật profile tại Tài khoản Muse và Flow."
         if credit_paused:
             detail = "Không còn profile Muse được điều phối. " + " ".join(dict.fromkeys(credit_paused[:3]))
         raise HTTPException(409, detail)
@@ -12634,6 +13907,8 @@ def _select_muse_profiles(
     if account_email:
         name, account, email = _resolve_muse_profile(account_email)
         if media_type == "video" and account.get("muse_video_enabled") is not True:
+            if account.get("muse_video_cooldown_until"):
+                raise HTTPException(409, _muse_video_wait_message([account]))
             reason = str(account.get("muse_video_error") or "Muse đã từ chối tạo video trên profile này.")
             raise HTTPException(
                 409,
@@ -12641,7 +13916,7 @@ def _select_muse_profiles(
                 "Bật lại Muse video sau khi quyền/khu vực đã thay đổi.",
             )
         if media_type == "video" and duration and int(duration) not in MUSE_ALLOWED_DURATIONS:
-            raise HTTPException(422, "Thời lượng video Muse chỉ hỗ trợ 5s, 10s hoặc 15s")
+            raise HTTPException(422, "Thời lượng video Muse chỉ hỗ trợ từ 5s đến 30s")
         return [(name, email)] * count
 
     # Take one snapshot for the whole batch. Calling _select_muse_profile for
@@ -12658,18 +13933,14 @@ def _select_muse_profiles(
         if _muse_profile_is_eligible(account, media_type)
     ]
     if not accounts:
-        if media_type == "video" and muse_accounts:
-            raise HTTPException(
-                409,
-                "Các profile Muse đang bật đều bị Muse từ chối tạo video hoặc đã tắt video. "
-                "Bật lại Muse video sau khi đổi proxy/khu vực hoặc xác nhận quyền tạo video.",
-            )
+        if media_type == "video":
+            raise HTTPException(409, _muse_video_unavailable_message(all_accounts))
         credit_paused = [
             str(account.get("muse_disabled_reason") or "").strip()
             for account in all_accounts
             if account.get("muse_disabled_reason")
         ]
-        detail = "Không có profile Muse đã đăng nhập trong nhóm đang bật. Hãy dùng Đăng nhập Muse hoặc bật profile tại Tài khoản Seedance."
+        detail = "Không có profile Muse đã đăng nhập trong nhóm đang bật. Hãy dùng Đăng nhập Muse hoặc bật profile tại Tài khoản Muse và Flow."
         if credit_paused:
             detail = "Không còn profile Muse được điều phối. " + " ".join(dict.fromkeys(credit_paused[:3]))
         raise HTTPException(409, detail)
@@ -12826,7 +14097,7 @@ def _reroute_queued_muse_rows(
             muse_batch_store.update(
                 str(current["id"]),
                 status="failed",
-                error=(
+                error=str(exc.detail) if media_type == "video" else (
                     f"Prompt chưa được gửi vì profile {failed_profile_email} "
                     f"{failed_profile_reason or f'bị Muse chặn tạo {media_type}'}; "
                     f"không còn profile phù hợp. {exc.detail}"
@@ -13156,7 +14427,7 @@ async def _verify_flow_profile_session(account_name: str) -> bool:
     async with pool.account_lock(account_name):
         try:
             manager = await async_playwright().start()
-            proxy = await asyncio.to_thread(pool.proxy_for_account, account_name)
+            proxy = await _run_slow_io(pool.proxy_for_account, account_name)
             context = await launch_account_context(
                 manager,
                 account_name,
@@ -13182,7 +14453,7 @@ async def _verify_flow_profile_session(account_name: str) -> bool:
                 if _flow_requires_sign_in(page_url, body_text):
                     pool.set_flow_login_status(account_name, False)
                     return False
-                if _flow_page_is_authenticated(page_url, body_text):
+                if await _flow_session_is_authenticated(page, body_text):
                     pool.set_flow_login_status(account_name, True)
                     return True
                 await page.wait_for_timeout(700)
@@ -13211,7 +14482,7 @@ async def _verify_muse_profile_session(account_name: str) -> bool:
     async with pool.account_lock(account_name):
         try:
             manager = await async_playwright().start()
-            proxy = await asyncio.to_thread(pool.proxy_for_account, account_name)
+            proxy = await _run_slow_io(pool.proxy_for_account, account_name)
             context = await launch_account_context(
                 manager,
                 account_name,
@@ -13309,8 +14580,8 @@ async def _muse_submit_verification_code(page, code: str) -> bool:
     return await _muse_wait_for_authenticated(page)
 
 
-async def _run_muse_login_profile(name: str, email: str, job_id: str):
-    """Sign into Muse in one persistent profile, using a fresh Gmail code if requested."""
+async def _run_muse_login_profile(name: str, email: str, job_id: str, pickup_url: str = ""):
+    """Sign into Muse in one persistent profile, using remail.best pickup URL or Gmail for OTP."""
     opened_here = False
     async with MUSE_LOGIN_SEMAPHORE:
         if JOBS.get(name, {}).get("id") != job_id:
@@ -13335,10 +14606,17 @@ async def _run_muse_login_profile(name: str, email: str, job_id: str):
 
                 baseline_error = ""
                 old_thread_ids = None
-                try:
-                    _gmail_page, old_thread_ids = await _muse_gmail_search_page(context)
-                except Exception as exc:
-                    baseline_error = str(exc)[:180]
+                if pickup_url:
+                    try:
+                        baseline_items = await asyncio.to_thread(fetch_remail_items, pickup_url)
+                        old_thread_ids = {item.get("id") for item in baseline_items}
+                    except Exception as exc:
+                        baseline_error = str(exc)[:180]
+                else:
+                    try:
+                        _gmail_page, old_thread_ids = await _muse_gmail_search_page(context)
+                    except Exception as exc:
+                        baseline_error = str(exc)[:180]
 
                 muse_open = await _muse_open_profile_page(
                     name,
@@ -13358,12 +14636,23 @@ async def _run_muse_login_profile(name: str, email: str, job_id: str):
                 elif state == "code":
                     pool.set_muse_login_status(name, False)
                     if baseline_error or old_thread_ids is None:
-                        manual_reason = "Không xác minh được thư mới trong Gmail của profile; hãy kiểm tra mã trên cửa sổ Chromium."
+                        manual_reason = (
+                            "Không đọc được hộp thư remail.best; hãy kiểm tra mã trên cửa sổ Chromium."
+                            if pickup_url
+                            else "Không xác minh được thư mới trong Gmail của profile; hãy kiểm tra mã trên cửa sổ Chromium."
+                        )
                         logged_in = False
                     else:
-                        code = await _muse_gmail_verification_code(context, old_thread_ids)
+                        if pickup_url:
+                            code = await poll_remail_verification_code(pickup_url, old_thread_ids)
+                        else:
+                            code = await _muse_gmail_verification_code(context, old_thread_ids)
                         if not code:
-                            manual_reason = "Chưa tìm thấy mã Muse mới trong Gmail; hãy mở Gmail và hoàn tất trên cửa sổ Chromium."
+                            manual_reason = (
+                                "Chưa tìm thấy mã Muse mới trên remail.best; hãy kiểm tra mã trên cửa sổ Chromium."
+                                if pickup_url
+                                else "Chưa tìm thấy mã Muse mới trong Gmail; hãy mở Gmail và hoàn tất trên cửa sổ Chromium."
+                            )
                             logged_in = False
                         else:
                             logged_in = await _muse_submit_verification_code(muse_page, code)
@@ -13463,11 +14752,17 @@ async def admin_muse_profiles_login(
             results.append({"name": name, "email": email, "status": "failed", "error": error})
             continue
 
+        pickup_url = str(
+            body.pickup_urls.get(name)
+            or body.pickup_urls.get(email)
+            or body.pickup_urls.get(email.lower())
+            or ""
+        ).strip()
         job = _new_login_job("muse-login")
         JOBS[name] = job
         _start_login_job(
             name,
-            _run_muse_login_profile(name, email, job["id"]),
+            _run_muse_login_profile(name, email, job["id"], pickup_url=pickup_url),
             job_id=job["id"],
         )
         results.append({"name": name, "email": email, "status": "accepted", "job": "queued"})
@@ -13503,7 +14798,7 @@ async def admin_muse_profile_open(
 async def _muse_generation_slot(profile_lock: asyncio.Lock):
     """Reserve one profile and one of the bounded global Muse worker slots."""
     # Take the profile lock first so same-profile waiters do not consume one
-    # of the 20 global slots while they are queued behind an active job.
+    # of the 30 global slots while they are queued behind an active job.
     async with profile_lock:
         async with MUSE_GENERATION_SEMAPHORE:
             yield
@@ -13555,6 +14850,14 @@ def _expire_muse_render_wait(row: dict, *, force: bool = False) -> bool:
     started_at = float(row.get("started_at") or row.get("created_at") or time.time())
     if not force and time.time() - started_at < MUSE_RENDER_MAX_WAIT_SEC:
         return False
+    if row.get("media_type") == "video" and row.get("selected_artifact_label"):
+        muse_batch_store.update(
+            str(row["id"]), status="failed", submission_state="failed",
+            failure_code="MUSE_VIDEO_DOWNLOAD_FAILED",
+            error="Muse đã hiển thị video nhưng Gateway chưa tải được tệp. Mở hội thoại đã lưu để tải lại.",
+            finished_at=time.time(),
+        )
+        return True
     muse_batch_store.update(
         str(row["id"]),
         status="failed",
@@ -13765,6 +15068,53 @@ def _schedule_muse_prompt_refusal_retry(row: dict) -> tuple[str, str]:
         return "state_changed", ""
     print(
         f"[muse-batch] prompt refusal task={task_id} media_type={media_type}; "
+        f"retrying once on another profile ({failed_account} -> {next_account})",
+        flush=True,
+    )
+    return "retried", next_email
+
+
+def _schedule_muse_stalled_artifact_retry(row: dict) -> tuple[str, str]:
+    """Rotate a stalled Muse video card (MP4 never ready) once to an untried profile."""
+    task_id = str(row.get("id") or "").strip()
+    current = muse_batch_store.get(task_id) if task_id else None
+    if (
+        not current
+        or current.get("status") not in {"submitting", "processing"}
+        or str(current.get("media_type") or "") != "video"
+        or current.get("result_url")
+    ):
+        return "state_changed", ""
+    if _muse_profile_retry_count(current) >= 1:
+        return "retry_exhausted", ""
+
+    tried_accounts = [
+        *(current.get("prompt_refusal_tried_accounts") or []),
+        *(current.get("automatic_profile_tried_accounts") or []),
+        *(current.get("reference_image_tried_accounts") or []),
+    ]
+    excluded = {str(name).strip() for name in tried_accounts if str(name).strip()}
+    failed_account = str(current.get("account") or "").strip()
+    if failed_account:
+        excluded.add(failed_account)
+    try:
+        next_account, _profile, next_email = _select_muse_profile(
+            media_type="video",
+            exclude_profile_names=excluded,
+        )
+    except HTTPException as exc:
+        return "no_alternate_profile", str(exc.detail or "")
+
+    if not muse_batch_store.retry_after_provider_error(
+        task_id,
+        failed_account,
+        next_account,
+        next_email,
+        reason="stalled_artifact",
+    ):
+        return "state_changed", ""
+    print(
+        f"[muse-batch] stalled video artifact task={task_id}; "
         f"retrying once on another profile ({failed_account} -> {next_account})",
         flush=True,
     )
@@ -14037,12 +15387,14 @@ def _schedule_muse_credit_exhaustion_retry(row: dict) -> tuple[str, str]:
     return "retried", next_email
 
 
-def _schedule_muse_video_daily_limit_retry(row: dict) -> tuple[str, str]:
-    """Rotate a Muse video task to another eligible video profile after a 24h limit reply."""
+def _schedule_muse_video_quota_retry(row: dict, *, weekly: bool) -> tuple[str, str]:
+    """Move a confirmed daily or weekly quota failure without creating a second task."""
     task_id = str(row.get("id") or "").strip()
     current = muse_batch_store.get(task_id) if task_id else None
     if (
         not current
+        or current.get("account") != row.get("account")
+        or current.get("assignment_mode") == "pinned"
         or current.get("status") != "processing"
         or current.get("media_type") != "video"
         or current.get("submission_state") not in {"sent", "polling"}
@@ -14052,7 +15404,7 @@ def _schedule_muse_video_daily_limit_retry(row: dict) -> tuple[str, str]:
         or current.get("result_url")
     ):
         return "state_changed", ""
-    if _muse_profile_retry_count(current) >= MUSE_VIDEO_DAILY_LIMIT_RETRY_LIMIT:
+    if _muse_profile_retry_count(current) >= MUSE_VIDEO_QUOTA_RETRY_LIMIT:
         return "retry_exhausted", ""
 
     tried_accounts = [
@@ -14072,17 +15424,18 @@ def _schedule_muse_video_daily_limit_retry(row: dict) -> tuple[str, str]:
     except HTTPException as exc:
         return "no_alternate_profile", str(exc.detail or "")
 
+    period = "tuần" if weekly else "ngày"
     if not muse_batch_store.retry_after_profile_restriction(
         task_id,
         failed_account,
         next_account,
         next_email,
-        error_message="Muse báo profile trước đã hết lượt tạo video trong 24 giờ qua; đang chuyển sang profile Muse khác.",
-        max_retries=MUSE_VIDEO_DAILY_LIMIT_RETRY_LIMIT,
+        error_message=f"Tài khoản trước đã hết hạn mức {period}. Đang thử tạo video trên tài khoản Muse khác.",
+        max_retries=MUSE_VIDEO_QUOTA_RETRY_LIMIT,
     ):
         return "state_changed", ""
     print(
-        f"[muse-batch] video daily limit task={task_id}; retrying on another profile "
+        f"[muse-batch] video quota limit weekly={weekly} task={task_id}; retrying on another profile "
         f"({failed_account} -> {next_account})",
         flush=True,
     )
@@ -14345,6 +15698,25 @@ def _muse_worker_current_rows(rows: list[dict], account_name: str) -> list[dict]
     return current_rows
 
 
+async def _retrieve_muse_result(context, **options):
+    """Never route a saved video download through generation retry handlers."""
+    download_only = (
+        options.get("resume_only") and options.get("media_type") == "video"
+        and options.get("selected_artifact_label")
+    )
+    try:
+        return await generate_muse_media(context, **options)
+    except (MuseRenderPendingError, MuseArtifactMismatchError, MuseDurationMismatchError,
+            MuseAspectRatioMismatchError, MuseLoginRequiredError):
+        raise
+    except MuseGenerationError as exc:
+        if not download_only:
+            raise
+        error = MuseGenerationError(f"Không tải được video từ hội thoại đã lưu. {exc}")
+        error.failure_code = "MUSE_VIDEO_DOWNLOAD_FAILED"
+        raise error from exc
+
+
 async def _run_muse_batch(
     batch_id: str,
     account_name: str,
@@ -14398,14 +15770,17 @@ async def _run_muse_batch(
                     current.get("account_email") or account_name or "profile đã chọn"
                 )
                 media_label = "video" if current.get("media_type") == "video" else "ảnh"
+                wait_message = _muse_video_wait_message([account]) if media_label == "video" and account else ""
+                if media_label == "video" and not any(_muse_profile_is_eligible(a, "video") for a in profiles):
+                    wait_message = _muse_video_unavailable_message(profiles)
                 muse_batch_store.update(
                     str(current["id"]),
                     status="failed",
-                    error=(
+                    error=wait_message or (
                         f"Prompt chưa được gửi vì profile {profile_label} không còn được bật "
                         f"cho luồng Muse {media_label}; hãy bật profile hoặc tạo lại job."
                     ),
-                    failure_code="MUSE_PROFILE_DISABLED",
+                    failure_code="MUSE_VIDEO_LIMIT" if wait_message else "MUSE_PROFILE_DISABLED",
                     finished_at=time.time(),
                 )
             rows = [
@@ -14499,7 +15874,7 @@ async def _run_muse_batch(
                     if not rows:
                         return
                     selected_ids = {str(row.get("id") or "") for row in rows}
-                    show_muse_window = any(row.get("media_type") == "video" for row in rows)
+                    show_muse_window = (not config.MUSE_VIDEO_HEADLESS) and any(row.get("media_type") == "video" for row in rows)
                     startup_row = next(
                         (
                             candidate for candidate in rows
@@ -14518,7 +15893,7 @@ async def _run_muse_batch(
                         else None
                     )
                     manager = await async_playwright().start()
-                    proxy = await asyncio.to_thread(pool.proxy_for_account, account_name)
+                    proxy = await _run_slow_io(pool.proxy_for_account, account_name)
                     context = await launch_account_context(
                         manager,
                         account_name,
@@ -14652,8 +16027,20 @@ async def _run_muse_batch(
                             TASK_REFERENCE_IMAGE_CACHE[task_id] = cached
                             reference_paths = list(cached.get("paths") or downloaded_paths)
 
-                        muse_upload_root, muse_upload_paths = optimize_muse_reference_images(
-                            reference_paths
+                        muse_upload_root, muse_upload_paths = await asyncio.to_thread(
+                            optimize_muse_reference_images,
+                            reference_paths,
+                        )
+                        raw_total_bytes = sum(
+                            Path(path).stat().st_size for path in reference_paths if Path(path).exists()
+                        )
+                        upload_total_bytes = sum(
+                            Path(path).stat().st_size for path in muse_upload_paths if Path(path).exists()
+                        )
+                        print(
+                            f"[muse-batch] prepared references task={task_id} count={len(muse_upload_paths)} "
+                            f"bytes={raw_total_bytes}->{upload_total_bytes}",
+                            flush=True,
                         )
                         for source_path, upload_path in zip(
                             reference_paths, muse_upload_paths
@@ -14756,7 +16143,7 @@ async def _run_muse_batch(
                             ),
                         )
                         video_timeout_sec = min(MUSE_VIDEO_RENDER_TIMEOUT_SEC, remaining_wait_sec)
-                    result_url = await generate_muse_media(
+                    result_url = await _retrieve_muse_result(
                         context,
                         media_type=str(row["media_type"]),
                         prompt=str(row["prompt"]),
@@ -14819,6 +16206,33 @@ async def _run_muse_batch(
                             finished_at=time.time(),
                         )
                     break
+                except MuseVideoArtifactStalledError as exc:
+                    outcome = "skipped"
+                    detail = ""
+                    if (
+                        not is_poll_recovery
+                        and str(row.get("assignment_mode") or "") != "pinned"
+                    ):
+                        outcome, detail = _schedule_muse_stalled_artifact_retry(row)
+                        if outcome == "retried":
+                            _schedule_muse_batch(batch_id)
+                            break
+                    if outcome != "state_changed":
+                        message = str(exc)
+                        if outcome == "retry_exhausted":
+                            message += " Hệ thống đã tự động thử lại 1 lần trên profile Muse khác nhưng video vẫn chưa tải được."
+                        elif outcome == "no_alternate_profile" and detail:
+                            message += f" Không còn profile Muse khác để thử lại: {detail}"
+                        message += " Bạn có thể mở hội thoại đã lưu để tải lại."
+                        muse_batch_store.update(
+                            task_id,
+                            status="failed",
+                            submission_state="failed",
+                            error=message[:500],
+                            failure_code=exc.failure_code,
+                            finished_at=time.time(),
+                        )
+                    break
                 except MuseUntrackedRenderPendingError as exc:
                     muse_batch_store.update(
                         task_id,
@@ -14828,6 +16242,56 @@ async def _run_muse_batch(
                         failure_code=exc.failure_code,
                         finished_at=time.time(),
                     )
+                except (MuseVideoSafetyBlockError, MuseImageSafetyBlockError) as exc:
+                    is_image_safety = isinstance(exc, MuseImageSafetyBlockError)
+                    media_label_vi = "ảnh" if is_image_safety else "video"
+                    current = muse_batch_store.get(task_id) or row
+                    if _muse_profile_retry_count(current) < 1:
+                        rewritten = rewrite_sensitive_prompt(str(current.get("prompt") or ""))
+                        if rewritten.changed:
+                            muse_batch_store.update(task_id, prompt=rewritten.text)
+                    outcome, detail = _schedule_muse_prompt_refusal_retry(row)
+                    if outcome == "retried":
+                        _schedule_muse_batch(batch_id)
+                    elif outcome != "state_changed":
+                        message = (
+                            "Muse đã chặn ảnh ở bước kiểm tra an toàn và không tạo ảnh đầu ra."
+                            if is_image_safety
+                            else "Muse đã chặn video ở bước kiểm tra an toàn và không tạo tệp MP4."
+                        )
+                        if outcome == "retry_exhausted":
+                            message += " Hệ thống đã tự động thử lại 1 lần trên profile Muse khác nhưng vẫn bị chặn."
+                        elif outcome == "no_alternate_profile" and detail:
+                            message += f" Không còn profile Muse khác để thử lại: {detail}"
+                        message += f" Hãy xem phản hồi trong hội thoại Muse và chỉnh lại nội dung trước khi tạo lại {media_label_vi}."
+                        excerpt = getattr(exc, "response_excerpt", "")
+                        if excerpt:
+                            message += f" Phản hồi Muse: {excerpt}"
+                        muse_batch_store.update(
+                            task_id,
+                            status="failed",
+                            submission_state="failed",
+                            error=message[:500],
+                            failure_code=exc.failure_code,
+                            finished_at=time.time(),
+                        )
+                    break
+                    if outcome != "state_changed":
+                        message = str(exc)
+                        if outcome == "retry_exhausted":
+                            message += " Hệ thống đã tự động thử lại 1 lần trên profile Muse khác nhưng video vẫn chưa tải được."
+                        elif outcome == "no_alternate_profile" and detail:
+                            message += f" Không còn profile Muse khác để thử lại: {detail}"
+                        message += " Bạn có thể mở hội thoại đã lưu để tải lại."
+                        muse_batch_store.update(
+                            task_id,
+                            status="failed",
+                            submission_state="failed",
+                            error=message[:500],
+                            failure_code=exc.failure_code,
+                            finished_at=time.time(),
+                        )
+                    break
                 except MuseImageRenderTimeoutError as exc:
                     # Images have a hard 300-second deadline. Mark timeout
                     # terminally so worker cleanup cannot schedule another poll.
@@ -14970,23 +16434,45 @@ async def _run_muse_batch(
                     if isinstance(exc, MuseProfileDisconnectedError):
                         pool.set_muse_enabled(account_name, False, reason=str(exc))
                     pool.set_muse_login_status(account_name, False)
-                    muse_batch_store.update(
-                        task_id,
-                        status="failed",
-                        error=str(exc)[:500],
-                        failure_code=getattr(exc, "failure_code", None),
-                        finished_at=time.time(),
-                    )
-                    for remaining in rows:
-                        pending = muse_batch_store.get(str(remaining.get("id") or ""))
-                        if pending and pending.get("status") == "queued":
-                            muse_batch_store.update(
-                                pending["id"],
-                                status="failed",
-                                error=str(exc)[:500],
-                                failure_code=getattr(exc, "failure_code", None),
-                                finished_at=time.time(),
+                    outcome = "pinned"
+                    detail = ""
+                    if str(row.get("assignment_mode") or "") != "pinned":
+                        outcome, detail = _schedule_muse_chat_switcher_retry(row)
+                    batches_to_schedule: set[str] = {batch_id} if outcome == "retried" else set()
+                    if outcome != "retried" and outcome != "state_changed":
+                        message = str(exc)
+                        if outcome == "no_alternate_profile" and detail:
+                            message += f" Không còn profile Muse khác phù hợp: {detail}"
+                        elif outcome == "retry_exhausted":
+                            message += " Job đã dùng hết một lần chuyển sang profile Muse khác."
+                        muse_batch_store.update(
+                            task_id,
+                            status="failed",
+                            error=message[:500],
+                            failure_code=getattr(exc, "failure_code", None),
+                            finished_at=time.time(),
+                        )
+                    queued_for_logged_out_profile = muse_batch_store.queued_for_account(account_name)
+                    for queued_type in ("image", "video"):
+                        queued_rows = [
+                            item for item in queued_for_logged_out_profile
+                            if str(item.get("media_type") or "") == queued_type
+                        ]
+                        if queued_rows:
+                            _reroute_queued_muse_rows(
+                                queued_rows,
+                                media_type=queued_type,
+                                failed_profile_email=str(row.get("account_email") or account_name),
+                                failed_profile_name=account_name,
+                                failed_profile_reason="đã hết phiên đăng nhập Muse",
                             )
+                            batches_to_schedule.update(
+                                str(item.get("batch_id") or "")
+                                for item in queued_rows
+                                if item.get("batch_id")
+                            )
+                    for affected_batch_id in batches_to_schedule:
+                        _schedule_muse_batch(affected_batch_id)
                     break
                 except MuseCreditExhaustedError as exc:
                     pool.set_muse_enabled(account_name, False, reason=str(exc))
@@ -15036,51 +16522,54 @@ async def _run_muse_batch(
                     for affected_batch_id in batches_to_schedule:
                         _schedule_muse_batch(affected_batch_id)
                     break
-                except MuseVideoDailyLimitError as exc:
-                    pool.set_muse_enabled(account_name, False, reason=str(exc))
-                    outcome, detail = _schedule_muse_video_daily_limit_retry(row)
-                    batches_to_schedule: set[str] = {batch_id} if outcome == "retried" else set()
+                except MuseVideoLimitError as exc:
+                    weekly = isinstance(exc, MuseVideoWeeklyLimitError)
+                    until = pool.pause_muse_video_until(account_name, exc.reset_at, weekly=weekly)
+                    reset = time.strftime("%H:%M:%S %d/%m/%Y %Z", time.localtime(until))
+                    qualifier = "dự kiến " if exc.estimated else ""
+                    message = (
+                        f"Hết hạn mức video tuần. Tạm dừng video trên tài khoản này {qualifier}đến {reset}."
+                        if weekly else f"Muse đã hết lượt tạo video. Tạm dừng video trên tài khoản này {qualifier}đến {reset}."
+                    )
+                    outcome = "stopped"
+                    if (weekly or isinstance(exc, MuseVideoDailyLimitError)) and row.get("media_type") == "video":
+                        if row.get("assignment_mode") == "pinned":
+                            message += " Tác vụ đã ghim tài khoản nên không tự chuyển."
+                        else:
+                            outcome, detail = _schedule_muse_video_quota_retry(row, weekly=weekly)
+                            if outcome == "no_alternate_profile":
+                                message = detail
+                            elif outcome == "retry_exhausted":
+                                profiles = pool.list_accounts()
+                                if any(_muse_profile_is_eligible(a, "video") for a in profiles):
+                                    message += f" Đã đạt giới hạn {MUSE_VIDEO_QUOTA_RETRY_LIMIT} lần chuyển tài khoản."
+                                else:
+                                    message = _muse_video_unavailable_message(profiles)
+                    batches_to_schedule = {batch_id} if outcome == "retried" else set()
                     if outcome != "retried":
                         current = muse_batch_store.get(task_id) or row
-                        if current.get("status") in {"submitting", "processing"}:
-                            message = (
-                                f"{exc} Profile {row.get('account_email') or account_name} đã được tắt "
-                                "điều phối Muse."
-                            )
-                            if outcome == "no_alternate_profile" and detail:
-                                message += f" Không còn profile Muse khác phù hợp: {detail}"
-                            elif outcome == "retry_exhausted":
-                                message += " Tác vụ đã dùng hết số lần chuyển profile tự động."
-                            elif outcome == "state_changed":
-                                message += " Tác vụ không thể chuyển an toàn sang profile khác."
+                        if current.get("account") == account_name and current.get("status") in {"submitting", "processing"}:
                             muse_batch_store.update(
-                                task_id,
-                                status="failed",
-                                error=message[:500],
-                                failure_code=exc.failure_code,
-                                finished_at=time.time(),
+                                task_id, status="failed", submission_state="failed",
+                                error=message, failure_code=exc.failure_code, finished_at=time.time(),
                             )
-
-                    # Do not let unsent Muse work continue on a profile disabled for video daily limit.
-                    queued_for_disabled_profile = muse_batch_store.queued_for_account(account_name)
-                    for queued_type in ("image", "video"):
-                        queued_rows = [
-                            item for item in queued_for_disabled_profile
-                            if str(item.get("media_type") or "") == queued_type
-                        ]
-                        if queued_rows:
-                            _reroute_queued_muse_rows(
-                                queued_rows,
-                                media_type=queued_type,
-                                failed_profile_email=str(row.get("account_email") or account_name),
-                                failed_profile_name=account_name,
-                                failed_profile_reason="đã hết lượt tạo video trong 24 giờ qua",
+                    queued = muse_batch_store.queued_for_account(account_name, media_type="video")
+                    movable = [item for item in queued if item.get("assignment_mode") != "pinned"]
+                    if movable:
+                        _reroute_queued_muse_rows(
+                            movable, media_type="video",
+                            failed_profile_email=str(row.get("account_email") or account_name),
+                            failed_profile_name=account_name,
+                            failed_profile_reason=message,
+                        )
+                    for item in queued:
+                        if item.get("assignment_mode") == "pinned":
+                            muse_batch_store.update(
+                                item["id"], status="failed", submission_state="failed",
+                                error=message, failure_code=exc.failure_code, finished_at=time.time(),
                             )
-                            batches_to_schedule.update(
-                                str(item.get("batch_id") or "")
-                                for item in queued_rows
-                                if item.get("batch_id")
-                            )
+                        elif item.get("batch_id"):
+                            batches_to_schedule.add(item["batch_id"])
                     for affected_batch_id in batches_to_schedule:
                         _schedule_muse_batch(affected_batch_id)
                     break
@@ -15234,10 +16723,17 @@ async def _run_muse_batch(
                         finished_at=None,
                     )
                     break
-                except MuseSubmissionUncertainError:
-                    # Do not fail or resubmit an ambiguous send. The worker
-                    # exits and its completion callback reopens Muse in
-                    # poll-only mode to look for this exact stored prompt.
+                except MuseSubmissionUncertainError as exc:
+                    # Without a thread, scheduling a poll would actually rotate
+                    # profiles and send the ambiguous prompt a second time.
+                    current = muse_batch_store.get(task_id) or row
+                    if not _is_muse_thread_url(str(current.get("conversation_url") or "")):
+                        muse_batch_store.update(
+                            task_id, status="failed", submission_state="failed",
+                            failure_code="MUSE_SUBMISSION_UNCONFIRMED",
+                            error=str(exc)[:500], finished_at=time.time(),
+                        )
+                        break
                     print(
                         f"[muse-batch] send acknowledgement uncertain task={task_id}; "
                         "switching to poll-only recovery.",
@@ -15715,14 +17211,25 @@ async def _cache_muse_task_references(row: dict):
     TASK_REFERENCE_IMAGE_CACHE[task_id] = snapshot
 
 
-def _muse_api_job_response(row: dict, *, include_owner_id: bool = False, include_billing: bool = False) -> dict:
+def _muse_api_job_response(
+    row: dict,
+    *,
+    include_owner_id: bool = False,
+    include_billing: bool = False,
+    compact: bool = False,
+) -> dict:
     """Public task representation; omit owner and API key metadata."""
+    if compact:
+        prompt_value, prompt_truncated = _compact_prompt_preview(row["prompt"])
+    else:
+        prompt_value, prompt_truncated = row["prompt"], False
     result = {
         "id": row["id"],
         "batch_id": row["batch_id"],
         "status": row["status"],
         "media_type": row["media_type"],
-        "prompt": row["prompt"],
+        "prompt": prompt_value,
+        "prompt_truncated": prompt_truncated,
         "account_email": row["account_email"],
         "duration": row.get("duration"),
         "ratio": row.get("ratio") or "9:16",
@@ -15736,29 +17243,10 @@ def _muse_api_job_response(row: dict, *, include_owner_id: bool = False, include
         "started_at": row.get("started_at"),
         "finished_at": row.get("finished_at"),
     }
+    if row.get("reused_from_task_id"):
+        result["reused_from_task_id"] = row["reused_from_task_id"]
     if include_owner_id:
         result["owner_id"] = row.get("owner_id") or None
-    if include_billing and row.get("billing_reservation_id"):
-        result["billing"] = {
-            "owner_id": row.get("owner_id") or "",
-            "reservation_id": row.get("billing_reservation_id") or "",
-            "job_id": row.get("billing_job_id") or "",
-            "quantity": max(0, int(row.get("billing_quantity") or 0)),
-            "chargeable": bool(row.get("billing_chargeable", 1)),
-            "status": row.get("billing_status") or "",
-        }
-    if row.get("billing_reservation_id") and str(row.get("media_type") or "") == "image":
-        result["image_credit"] = {
-            "status": row.get("billing_status") or "reserved",
-            "units": max(1, int(row.get("billing_quantity") or 1)),
-            "chargeable": bool(row.get("billing_chargeable", 1)),
-        }
-    if row.get("billing_reservation_id") and str(row.get("media_type") or "") == "video":
-        result["seedance_credit"] = {
-            "status": row.get("billing_status") or "reserved",
-            "units": max(1, int(row.get("billing_quantity") or 1)),
-            "chargeable": bool(row.get("billing_chargeable", 1)),
-        }
     return result
 
 
@@ -15811,7 +17299,7 @@ async def _normalize_muse_batch_options(
         raise HTTPException(422, "Tỷ lệ khung hình phải là 9:16, 16:9, 1:1, 4:3 hoặc 3:4")
     requested_duration = int(duration or 10) if media_type == "video" else None
     if media_type == "video" and requested_duration not in MUSE_ALLOWED_DURATIONS:
-        raise HTTPException(422, "Thời lượng video Muse chỉ hỗ trợ 5s, 10s hoặc 15s")
+        raise HTTPException(422, "Thời lượng video Muse chỉ hỗ trợ từ 5s đến 30s")
     if len(reference_images) > 30:
         raise HTTPException(422, "Mỗi tác vụ tối đa 30 ảnh tham chiếu")
     mode = reference_image_mode if media_type == "video" else "none"
@@ -16150,24 +17638,6 @@ async def get_muse_job(
     )
     if not row:
         raise HTTPException(404, "Muse task not found")
-    if row.get("media_type") == "image" and row.get("billing_reservation_id"):
-        rows = await asyncio.to_thread(
-            muse_batch_store.batch_for_client,
-            str(row.get("batch_id") or ""),
-            client["api_key_hash"],
-            owner_id=client.get("owner_id"),
-        )
-        rows = await _settle_public_muse_image_billing(rows, x_maivideo_auth_token)
-        row = next((item for item in rows if str(item.get("id") or "") == task_id), row)
-    elif row.get("media_type") == "video" and row.get("billing_reservation_id"):
-        rows = await asyncio.to_thread(
-            muse_batch_store.batch_for_client,
-            str(row.get("batch_id") or ""),
-            client["api_key_hash"],
-            owner_id=client.get("owner_id"),
-        )
-        rows = await _settle_public_muse_video_billing(rows, x_maivideo_auth_token)
-        row = next((item for item in rows if str(item.get("id") or "") == task_id), row)
     return _muse_api_job_response(row)
 
 
@@ -16191,10 +17661,6 @@ async def get_muse_batch(
     )
     if not rows:
         raise HTTPException(404, "Muse batch not found")
-    if any(row.get("media_type") == "image" and row.get("billing_reservation_id") for row in rows):
-        rows = await _settle_public_muse_image_billing(rows, x_maivideo_auth_token)
-    elif any(row.get("media_type") == "video" and row.get("billing_reservation_id") for row in rows):
-        rows = await _settle_public_muse_video_billing(rows, x_maivideo_auth_token)
     return _muse_api_batch_response(batch_id, rows)
 
 
@@ -16231,10 +17697,10 @@ async def _create_admin_muse_batch(
             "prompt": prompt,
             "owner_id": owner_id,
             "assignment_mode": "pinned" if body.account_email else "auto",
-            "billing_reservation_id": body.billing_reservation_id or "",
-            "billing_job_id": body.billing_job_id or "",
-            "billing_quantity": body.billing_quantity,
-            "billing_chargeable": body.billing_chargeable,
+            "billing_reservation_id": "",
+            "billing_job_id": "",
+            "billing_quantity": 0,
+            "billing_chargeable": False,
             **options,
         }
         for prompt in prompts
@@ -16345,10 +17811,10 @@ async def admin_muse_create_generation(
             reference_image_names=body.reference_image_names,
             reference_image_mode=body.reference_image_mode,
             character_color_description=body.character_color_description,
-            billing_reservation_id=body.billing_reservation_id,
-            billing_job_id=body.billing_job_id,
-            billing_quantity=body.billing_quantity,
-            billing_chargeable=body.billing_chargeable,
+            billing_reservation_id=None,
+            billing_job_id=None,
+            billing_quantity=0,
+            billing_chargeable=False,
         ),
         owner_id,
         reference_cache_source_task_id=x_muse_reference_cache_source,
@@ -16376,6 +17842,8 @@ async def admin_muse_retry_job(
     row = rows[0]
     if owner_id and str(row.get("owner_id") or "") != owner_id:
         raise HTTPException(404, "Không tìm thấy tác vụ Muse.")
+    if row.get("status") == "failed" and row.get("failure_code") == "MUSE_VIDEO_REFUSED":
+        raise HTTPException(409, "Muse đã từ chối video. Hãy chọn ‘Tạo tương tự’ và chỉnh nội dung trước khi gửi lại.")
     switcher_error = str(row.get("error") or "")
     is_unsent_chat_switcher_failure = (
         row.get("status") == "failed"
@@ -16397,16 +17865,6 @@ async def admin_muse_retry_job(
             str(row.get("account") or ""),
         ):
             raise HTTPException(409, "Tác vụ đã thay đổi trạng thái hoặc không còn an toàn để gửi lại.")
-        if body:
-            await asyncio.to_thread(
-                muse_batch_store.update,
-                task_id,
-                billing_reservation_id=body.billing_reservation_id,
-                billing_job_id=body.billing_job_id,
-                billing_quantity=body.billing_quantity,
-                billing_chargeable=body.billing_chargeable,
-                billing_status="reserved",
-            )
         _schedule_muse_batch(str(row.get("batch_id") or ""))
         retried = muse_batch_store.get(task_id)
         return {
@@ -16423,11 +17881,16 @@ async def admin_muse_retry_job(
         raise HTTPException(
             422,
             "Cấu hình thời lượng của job cũ không còn được hỗ trợ. Hãy dùng ‘Tạo tương tự’ "
-            "để chọn thời lượng 5s, 10s hoặc 15s.",
+            "để chọn thời lượng từ 5s đến 30s.",
         )
+    retry_prompt = row["prompt"]
+    if row.get("failure_code") == "MUSE_VIDEO_SAFETY_BLOCKED":
+        rewritten = rewrite_sensitive_prompt(str(retry_prompt or ""))
+        if rewritten.changed:
+            retry_prompt = rewritten.text
     request = MuseGenerationRequest(
         media_type=row["media_type"],
-        prompt=row["prompt"],
+        prompt=retry_prompt,
         account_email=None,
         duration=row.get("duration"),
         ratio=row.get("ratio") or "9:16",
@@ -16447,15 +17910,27 @@ async def admin_muse_retry_job(
             reference_image_names=request.reference_image_names,
             reference_image_mode=request.reference_image_mode,
             character_color_description=request.character_color_description,
-            billing_reservation_id=body.billing_reservation_id if body else None,
-            billing_job_id=body.billing_job_id if body else None,
-            billing_quantity=body.billing_quantity if body else 0,
-            billing_chargeable=body.billing_chargeable if body else True,
+            billing_reservation_id=None,
+            billing_job_id=None,
+            billing_quantity=0,
+            billing_chargeable=False,
         ),
         owner_id or row.get("owner_id"),
         reference_cache_source_task_id=task_id,
     )
     return result["jobs"][0]
+
+
+@app.post("/api/admin/muse/jobs/{task_id}/resume-download", status_code=202)
+async def admin_muse_resume_download(task_id: str, x_admin_key: str | None = Header(default=None)):
+    """Retrieve an existing video without creating a generation or changing profiles."""
+    _admin_auth(x_admin_key)
+    _ensure_muse_job_intake_open()
+    batch_id = muse_batch_store.resume_video_download(task_id)
+    if not batch_id:
+        raise HTTPException(409, "Tác vụ không có video Muse đủ điều kiện tải lại hoặc profile đang bận.")
+    _schedule_muse_batch(batch_id)
+    return {"id": task_id, "status": "processing"}
 
 
 @app.post("/api/admin/muse/jobs/repoll-image-downloads", status_code=202)
@@ -16522,18 +17997,26 @@ async def admin_muse_job_details(
 @app.get("/api/admin/muse/jobs")
 async def admin_muse_jobs(
     limit: int = 100,
+    offset: int = 0,
     batch_id: str | None = None,
     owner_id: str | None = None,
     media_type: str | None = None,
+    status: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
     include_owners: bool = False,
+    compact: bool = False,
     x_admin_key: str | None = Header(default=None),
 ):
     _admin_auth(x_admin_key)
     if media_type and media_type not in {"image", "video"}:
         raise HTTPException(422, "media_type phải là image hoặc video")
+    created_after, created_before = _parse_vn_date_bounds(date_from, date_to)
     selected_owner_id = None
     if owner_id:
         selected_owner_id = "unassigned" if owner_id.strip().lower() == "unassigned" else _normalize_owner_id(owner_id, required=True)
+    page_limit = min(max(int(limit or 100), 1), 500)
+    page_offset = max(int(offset or 0), 0)
     def load_jobs():
         if batch_id:
             jobs = muse_batch_store.batch(batch_id)
@@ -16543,23 +18026,74 @@ async def admin_muse_jobs(
                 jobs = [row for row in jobs if not row.get("owner_id")]
             elif selected_owner_id:
                 jobs = [row for row in jobs if row.get("owner_id") == selected_owner_id]
+            if created_after is not None:
+                jobs = [row for row in jobs if float(row.get("created_at") or 0) >= created_after]
+            if created_before is not None:
+                jobs = [row for row in jobs if float(row.get("created_at") or 0) < created_before]
             total = len(jobs)
+            status_counts = {
+                "total": total,
+                "queued": sum(1 for row in jobs if row.get("status") == "queued"),
+                "submitting": sum(1 for row in jobs if row.get("status") == "submitting"),
+                "processing": sum(1 for row in jobs if row.get("status") == "processing"),
+                "completed": sum(1 for row in jobs if row.get("status") == "completed"),
+                "failed": sum(1 for row in jobs if row.get("status") == "failed"),
+                "cancelled": sum(1 for row in jobs if row.get("status") == "cancelled"),
+            }
+            status_counts["active"] = (
+                status_counts["queued"] + status_counts["submitting"] + status_counts["processing"]
+            )
+            norm_status = str(status or "").strip().lower()
+            if norm_status in {"processing", "active"}:
+                jobs = [row for row in jobs if row.get("status") in {"queued", "submitting", "processing", "downloading"}]
+                total = len(jobs)
+            elif norm_status in {"completed", "failed", "cancelled", "queued", "submitting"}:
+                jobs = [row for row in jobs if row.get("status") == norm_status]
+                total = len(jobs)
+            has_more = False
         else:
             jobs = muse_batch_store.recent(
-                limit,
+                page_limit,
                 owner_id=selected_owner_id,
                 media_type=media_type,
+                offset=page_offset,
+                status=status,
+                created_after=created_after,
+                created_before=created_before,
             )
             total = muse_batch_store.count(
-                owner_id=selected_owner_id, media_type=media_type
+                owner_id=selected_owner_id,
+                media_type=media_type,
+                status=status,
+                created_after=created_after,
+                created_before=created_before,
             )
+            status_counts = muse_batch_store.status_counts(
+                owner_id=selected_owner_id,
+                media_type=media_type,
+                created_after=created_after,
+                created_before=created_before,
+            )
+            has_more = page_offset + len(jobs) < total
         payload = {
-            "jobs": [_muse_api_job_response(row, include_owner_id=True, include_billing=True) for row in jobs],
+            "jobs": [
+                _muse_api_job_response(
+                    row,
+                    include_owner_id=True,
+                    include_billing=True,
+                    compact=compact,
+                )
+                for row in jobs
+            ],
             "total": total,
+            "limit": page_limit,
+            "offset": page_offset,
+            "has_more": has_more,
+            "status_counts": status_counts,
         }
         if include_owners:
             payload["owners"] = muse_batch_store.owner_summaries(media_type=media_type)
-            payload["owner_emails"] = store.owner_email_map()
+            payload["owner_emails"] = _cached_owner_email_map()
         return payload
 
     # This endpoint is refreshed repeatedly by the queue UI. Keep SQLite reads
@@ -17011,7 +18545,7 @@ async def _check_profile_auth_after_login(name: str, profile_dir: Path | None = 
     selected_proxy = (
         proxy
         if proxy is not None
-        else await asyncio.to_thread(pool.proxy_for_account, name)
+        else await _run_slow_io(pool.proxy_for_account, name)
     )
     state = await check_login_state_details(
         name,
@@ -17037,10 +18571,7 @@ async def _run_add_job(name: str, email: str, password: str, totp: str,
 
     staged = staged_profile_dir is not None
     profile_dir = Path(staged_profile_dir) if staged else pool.accounts_dir / name
-    previous_account = next(
-        (item for item in pool.list_accounts() if item.get("name") == name),
-        None,
-    ) if staged else None
+    previous_account = (await _run_fast(_pool_account_by_name, name)) if staged else None
     initial_job = dict(JOBS.get(name, {}))
     job_id = initial_job.get("id") or uuid.uuid4().hex
     if initial_job.get("id") and JOBS.get(name, {}).get("id") != job_id:
@@ -17120,7 +18651,7 @@ async def _run_add_job(name: str, email: str, password: str, totp: str,
                     password,
                     totp,
                     profile_dir=profile_dir,
-                    proxy=await asyncio.to_thread(pool.proxy_for_account, name),
+                    proxy=await _run_slow_io(pool.proxy_for_account, name),
                 )
                 # add_account_flow returns after the OAuth callback, but the
                 # persistent profile may still be flushing cookies while its
@@ -17131,7 +18662,7 @@ async def _run_add_job(name: str, email: str, password: str, totp: str,
                 if not await _check_profile_auth_after_login(
                     name,
                     profile_dir=profile_dir,
-                    proxy=await asyncio.to_thread(pool.proxy_for_account, name),
+                    proxy=await _run_slow_io(pool.proxy_for_account, name),
                 ):
                     raise RuntimeError(
                         "Google login completed but a fresh Chromium check "
@@ -17244,7 +18775,7 @@ async def _run_existing_relogin_job(name: str, email: str):
                 # flow is using it.
                 async with pool.account_lock(name):
                     relogin_result = await relogin_existing_account_flow(
-                        name, email, proxy=await asyncio.to_thread(pool.proxy_for_account, name)
+                        name, email, proxy=await _run_slow_io(pool.proxy_for_account, name)
                     )
                     if not relogin_result:
                         raise RuntimeError("profile relogin did not restore a Dola session")
@@ -17287,7 +18818,6 @@ async def _run_existing_relogin_job(name: str, email: str):
         raise
 
 
-@app.post("/api/admin/accounts", status_code=202)
 async def admin_account_add(body: AccountAdd, x_admin_key: str | None = Header(default=None)):
     _admin_auth(x_admin_key)
     email = body.email.strip()
@@ -17339,7 +18869,6 @@ async def admin_account_add(body: AccountAdd, x_admin_key: str | None = Header(d
     }
 
 
-@app.post("/api/admin/accounts/{name}/relogin", status_code=202)
 async def admin_account_relogin(name: str, body: AccountRelogin,
                                 x_admin_key: str | None = Header(default=None)):
     """Replace a failed/expired profile and queue a fresh Google OAuth flow."""
@@ -17425,7 +18954,6 @@ async def admin_account_relogin(name: str, body: AccountRelogin,
     }
 
 
-@app.post("/api/admin/accounts/{name}/relogin-session", status_code=202)
 async def admin_account_relogin_session(name: str,
                                         x_admin_key: str | None = Header(default=None)):
     """Queue a Dola relogin through the Google session in the existing profile."""
@@ -17519,15 +19047,7 @@ async def pause_profile_sync(name: str, x_admin_key: str | None = Header(default
 @app.get("/api/admin/jobs")
 async def admin_jobs(x_admin_key: str | None = Header(default=None)):
     _admin_auth(x_admin_key)
-    open_profiles = {
-        name: {
-            "opened_at": session["opened_at"],
-            "extension_loaded": session["extension_loaded"],
-        }
-        for name, session in OPEN_PROFILE_SESSIONS.items()
-        if not session.get("cleaned")
-    }
-    return {"jobs": JOBS, "open_profiles": open_profiles}
+    return {"jobs": JOBS, "open_profiles": _open_profiles_snapshot()}
 
 
 @app.get("/api/admin/tasks")
@@ -17542,25 +19062,32 @@ async def admin_tasks(
     selected_owner_id = _normalize_owner_id(owner_id)
     page_limit = min(max(limit, 1), 500)
     page_offset = max(offset, 0)
-    tasks = store.recent_queue_tasks(
-        page_limit,
-        owner_id=selected_owner_id,
-        offset=page_offset,
-    )
-    total = store.count_tasks(owner_id=selected_owner_id)
-    result = {
-        "tasks": tasks,
-        "total": total,
-        "limit": page_limit,
-        "offset": page_offset,
-        "has_more": page_offset + len(tasks) < total,
-    }
-    if include_owners:
-        result["owners"] = store.task_owner_summaries()
-        result["owner_emails"] = store.owner_email_map()
-        result["flow_owners"] = flow_batch_store.owner_summaries(media_type="video")
-        result["muse_owners"] = muse_batch_store.owner_summaries(media_type="video")
-    return result
+
+    def query_tasks():
+        tasks = [
+            {**row, "chat_url": _dola_chat_url(row.get("conversation_id"))}
+            for row in store.recent_queue_tasks(
+                page_limit,
+                owner_id=selected_owner_id,
+                offset=page_offset,
+            )
+        ]
+        total = store.count_tasks(owner_id=selected_owner_id)
+        result = {
+            "tasks": tasks,
+            "total": total,
+            "limit": page_limit,
+            "offset": page_offset,
+            "has_more": page_offset + len(tasks) < total,
+        }
+        if include_owners:
+            result["owners"] = store.task_owner_summaries()
+            result["owner_emails"] = _cached_owner_email_map()
+            result["flow_owners"] = flow_batch_store.owner_summaries(media_type="video")
+            result["muse_owners"] = muse_batch_store.owner_summaries(media_type="video")
+        return result
+
+    return await _run_fast(query_tasks)
 
 
 @app.get("/api/admin/tasks/status")
@@ -17588,7 +19115,6 @@ async def admin_tasks_status(ids: str = "", x_admin_key: str | None = Header(def
     }
 
 
-@app.post("/api/admin/tasks/{task_id}/retry-no-video")
 async def admin_retry_no_video(
     task_id: str,
     body: AdminNoVideoRetryRequest,
@@ -17960,7 +19486,7 @@ async def user_api_keys(
     _user_key_admin_auth(x_admin_key)
     owner_id = _normalize_owner_id(x_dola_owner_id, required=True)
     owner_email = _normalize_owner_email(x_dola_owner_email)
-    created = store.ensure_user_key(owner_id, "Seedance API", owner_email=owner_email)
+    created = store.ensure_user_key(owner_id, "Muse & Flow API", owner_email=owner_email)
     if created:
         created.pop("owner_id", None)
     return {"keys": store.list_user_keys(owner_id), "created": created}

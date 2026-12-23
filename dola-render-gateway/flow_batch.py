@@ -11,6 +11,17 @@ class FlowProfileCapacityError(RuntimeError):
     """Raised when a profile already has its maximum active Flow jobs."""
 
 
+def _status_filter_clause(status: str | None) -> tuple[str | None, list[str]]:
+    norm = str(status or "").strip().lower()
+    if not norm or norm == "all":
+        return None, []
+    if norm in {"processing", "active"}:
+        return "status IN ('queued', 'submitting', 'processing', 'downloading')", []
+    if norm in {"completed", "failed", "cancelled", "queued", "submitting"}:
+        return "status=?", [norm]
+    return None, []
+
+
 class FlowBatchStore:
     ACTIVE_STATUSES = ("queued", "submitting", "processing", "downloading")
     MAX_CREDIT_PROFILE_SWITCHES = 10
@@ -23,11 +34,15 @@ class FlowBatchStore:
         connection = sqlite3.connect(self.database_path, timeout=30)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA busy_timeout=30000")
+        connection.execute("PRAGMA synchronous=NORMAL")
+        connection.execute("PRAGMA temp_store=MEMORY")
+        connection.execute("PRAGMA cache_size=-16000")
         return connection
 
     def _initialize(self):
         Path(self.database_path).expanduser().parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as connection:
+            connection.execute("PRAGMA journal_mode=WAL")
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS flow_image_jobs (
@@ -116,6 +131,14 @@ class FlowBatchStore:
                 "ON flow_image_jobs(owner_id, created_at DESC)"
             )
             connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_flow_image_jobs_media_created "
+                "ON flow_image_jobs(media_type, created_at DESC)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_flow_image_jobs_media_owner_created "
+                "ON flow_image_jobs(media_type, owner_id, created_at DESC)"
+            )
+            connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS flow_profile_projects (
                     account TEXT PRIMARY KEY,
@@ -129,28 +152,31 @@ class FlowBatchStore:
     def _dict(row):
         return dict(row) if row else None
 
-    def create_many(self, rows: list[dict], *, max_active_per_account: int = 5):
+    def create_many(self, rows: list[dict], *, max_active_per_account: int | None = None):
         now = time.time()
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             added_per_account: dict[str, int] = {}
+            enforce_limit = max_active_per_account is not None and int(max_active_per_account) > 0
+            max_limit = int(max_active_per_account) if enforce_limit else 0
             for row in rows:
                 account = str(row.get("account") or "").strip()
                 if not account:
                     raise ValueError("Flow job requires a profile")
-                if account not in added_per_account:
-                    placeholders = ",".join("?" for _ in self.ACTIVE_STATUSES)
-                    active = connection.execute(
-                        f"SELECT COUNT(*) FROM flow_image_jobs WHERE account=? AND status IN ({placeholders})",
-                        (account, *self.ACTIVE_STATUSES),
-                    ).fetchone()[0]
-                    added_per_account[account] = int(active or 0)
-                if added_per_account[account] >= max_active_per_account:
-                    raise FlowProfileCapacityError(
-                        f"Profile {row.get('account_email') or account} đã có "
-                        f"{max_active_per_account} job Flow đang chạy"
-                    )
-                added_per_account[account] += 1
+                if enforce_limit:
+                    if account not in added_per_account:
+                        placeholders = ",".join("?" for _ in self.ACTIVE_STATUSES)
+                        active = connection.execute(
+                            f"SELECT COUNT(*) FROM flow_image_jobs WHERE account=? AND status IN ({placeholders})",
+                            (account, *self.ACTIVE_STATUSES),
+                        ).fetchone()[0]
+                        added_per_account[account] = int(active or 0)
+                    if added_per_account[account] >= max_limit:
+                        raise FlowProfileCapacityError(
+                            f"Profile {row.get('account_email') or account} đã có "
+                            f"{max_limit} job Flow đang chạy"
+                        )
+                    added_per_account[account] += 1
 
             connection.executemany(
                 """
@@ -312,15 +338,17 @@ class FlowBatchStore:
             )
             return int(cursor.rowcount or 0) == 1
 
-    def retry_after_video_generation_failure(
+    def retry_after_generation_failure(
         self,
         task_id: str,
         expected_account: str,
         next_account: str,
         next_email: str,
         error_message: str,
+        *,
+        media_type: str | None = None,
     ) -> bool:
-        """Requeue one explicitly failed Flow video on a different profile."""
+        """Requeue one explicitly failed Flow image or video on a different profile."""
         expected_account = str(expected_account or "").strip()
         next_account = str(next_account or "").strip()
         next_email = str(next_email or "").strip()
@@ -338,8 +366,8 @@ class FlowBatchStore:
             if (
                 not row
                 or str(row["account"] or "") != expected_account
-                or str(row["media_type"] or "") != "video"
-                or str(row["status"] or "") != "processing"
+                or (media_type is not None and str(row["media_type"] or "") != media_type)
+                or str(row["status"] or "") not in {"submitting", "processing"}
                 or str(row["result_url"] or "")
             ):
                 return False
@@ -371,12 +399,12 @@ class FlowBatchStore:
                 "poll_before_video_cards='[]', result_url='', error=?, failure_code='', "
                 "profile_retry_count=1, profile_tried_accounts=?, started_at=NULL, "
                 "finished_at=NULL, updated_at=? "
-                "WHERE id=? AND account=? AND media_type='video' AND status='processing' "
+                "WHERE id=? AND account=? AND status IN ('submitting', 'processing') "
                 "AND result_url='' AND credit_retry_count=0 AND profile_retry_count=0",
                 (
                     next_account,
                     next_email,
-                    str(error_message or "Google Flow báo video không thành công; đang thử profile Flow khác.")[:500],
+                    str(error_message or "Google Flow báo tạo không thành công; đang thử profile Flow khác.")[:500],
                     json.dumps(tried, ensure_ascii=False),
                     now,
                     str(task_id),
@@ -384,6 +412,24 @@ class FlowBatchStore:
                 ),
             )
             return int(cursor.rowcount or 0) == 1
+
+    def retry_after_video_generation_failure(
+        self,
+        task_id: str,
+        expected_account: str,
+        next_account: str,
+        next_email: str,
+        error_message: str,
+    ) -> bool:
+        """Requeue one explicitly failed Flow video on a different profile."""
+        return self.retry_after_generation_failure(
+            task_id,
+            expected_account,
+            next_account,
+            next_email,
+            error_message,
+            media_type="video",
+        )
 
     def reassign_queued(self, task_id: str, from_account: str, to_account: str, to_email: str, error_message: str = "") -> bool:
         """Move an unsent job away from a profile whose Flow pool was disabled."""
@@ -416,13 +462,14 @@ class FlowBatchStore:
             )
         return int(cursor.rowcount or 0) == 1
 
-    def cancel_active(self, task_id: str):
+    def cancel_active(self, task_id: str, *, error: str = "Đã dừng bởi quản trị viên"):
         now = time.time()
+        reason = str(error or "Đã dừng bởi quản trị viên")[:500]
         with self._connect() as connection:
             cursor = connection.execute(
                 "UPDATE flow_image_jobs SET status='cancelled', error=?, finished_at=?, updated_at=? "
                 "WHERE id=? AND status IN ('queued', 'submitting', 'processing', 'downloading')",
-                ("Đã dừng bởi quản trị viên", now, now, task_id),
+                (reason, now, now, task_id),
             )
             return cursor.rowcount == 1
 
@@ -443,7 +490,14 @@ class FlowBatchStore:
             connection.execute(f"DELETE FROM flow_image_jobs WHERE {where}", params)
             return [row["id"] for row in rows]
 
-    def delete_terminal(self, task_ids: list[str], media_type: str, owner_id: str | None = None):
+    def delete_terminal(
+        self,
+        task_ids: list[str],
+        media_type: str,
+        owner_id: str | None = None,
+        *,
+        allow_unsettled_billing: bool = False,
+    ):
         """Remove selected terminal Flow jobs in the requested owner/media scope."""
         ids = list(dict.fromkeys(str(value).strip() for value in task_ids if str(value).strip()))
         if not ids or media_type not in {"image", "video"}:
@@ -452,8 +506,9 @@ class FlowBatchStore:
         where = (
             f"id IN ({placeholders}) AND media_type=? "
             "AND status IN ('completed', 'failed', 'cancelled') "
-            "AND (billing_reservation_id='' OR billing_status IN ('committed', 'released'))"
         )
+        if not allow_unsettled_billing:
+            where += "AND (billing_reservation_id='' OR billing_status IN ('committed', 'released'))"
         params: list[object] = [*ids, media_type]
         if owner_id:
             where += " AND owner_id=?"
@@ -562,8 +617,19 @@ class FlowBatchStore:
             ).fetchall()
         return [self._decode_references(self._dict(row)) for row in rows]
 
-    def recent(self, limit: int = 100, *, owner_id: str | None = None, media_type: str | None = None):
-        bounded = min(max(int(limit or 100), 1), 200)
+    def recent(
+        self,
+        limit: int = 100,
+        *,
+        owner_id: str | None = None,
+        media_type: str | None = None,
+        offset: int = 0,
+        status: str | None = None,
+        created_after: float | None = None,
+        created_before: float | None = None,
+    ):
+        bounded = min(max(int(limit or 100), 1), 500)
+        page_offset = max(0, int(offset or 0))
         conditions = []
         params: list[object] = []
         if owner_id is not None:
@@ -572,13 +638,108 @@ class FlowBatchStore:
         if media_type in {"image", "video"}:
             conditions.append("media_type=?")
             params.append(media_type)
+        status_clause, status_params = _status_filter_clause(status)
+        if status_clause:
+            conditions.append(status_clause)
+            params.extend(status_params)
+        if created_after is not None:
+            conditions.append("created_at >= ?")
+            params.append(float(created_after))
+        if created_before is not None:
+            conditions.append("created_at < ?")
+            params.append(float(created_before))
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
         with self._connect() as connection:
             rows = connection.execute(
-                f"SELECT * FROM flow_image_jobs{where} ORDER BY created_at DESC LIMIT ?",
-                (*params, bounded),
+                f"SELECT * FROM flow_image_jobs{where} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?",
+                (*params, bounded, page_offset),
             ).fetchall()
         return [self._decode_references(self._dict(row)) for row in rows]
+
+    def count(
+        self,
+        *,
+        owner_id: str | None = None,
+        media_type: str | None = None,
+        status: str | None = None,
+        created_after: float | None = None,
+        created_before: float | None = None,
+    ) -> int:
+        conditions = []
+        params: list[object] = []
+        if owner_id is not None:
+            conditions.append("owner_id=?")
+            params.append(str(owner_id))
+        if media_type in {"image", "video"}:
+            conditions.append("media_type=?")
+            params.append(media_type)
+        status_clause, status_params = _status_filter_clause(status)
+        if status_clause:
+            conditions.append(status_clause)
+            params.extend(status_params)
+        if created_after is not None:
+            conditions.append("created_at >= ?")
+            params.append(float(created_after))
+        if created_before is not None:
+            conditions.append("created_at < ?")
+            params.append(float(created_before))
+        where = " WHERE " + " AND ".join(conditions) if conditions else ""
+        with self._connect() as connection:
+            row = connection.execute(
+                f"SELECT COUNT(*) FROM flow_image_jobs{where}",
+                params,
+            ).fetchone()
+        return int(row[0] or 0) if row else 0
+
+    def status_counts(
+        self,
+        *,
+        owner_id: str | None = None,
+        media_type: str | None = None,
+        created_after: float | None = None,
+        created_before: float | None = None,
+    ) -> dict[str, int]:
+        conditions = []
+        params: list[object] = []
+        if owner_id is not None:
+            conditions.append("owner_id=?")
+            params.append(str(owner_id))
+        if media_type in {"image", "video"}:
+            conditions.append("media_type=?")
+            params.append(media_type)
+        if created_after is not None:
+            conditions.append("created_at >= ?")
+            params.append(float(created_after))
+        if created_before is not None:
+            conditions.append("created_at < ?")
+            params.append(float(created_before))
+        where = " WHERE " + " AND ".join(conditions) if conditions else ""
+        counts = {
+            "total": 0,
+            "queued": 0,
+            "submitting": 0,
+            "processing": 0,
+            "downloading": 0,
+            "completed": 0,
+            "failed": 0,
+            "cancelled": 0,
+            "active": 0,
+        }
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"SELECT status, COUNT(*) AS cnt FROM flow_image_jobs{where} GROUP BY status",
+                params,
+            ).fetchall()
+        for row in rows:
+            status = str(row["status"] or "").strip().lower()
+            cnt = int(row["cnt"] or 0)
+            counts["total"] += cnt
+            if status in counts:
+                counts[status] += cnt
+        counts["active"] = (
+            counts["queued"] + counts["submitting"] + counts["processing"] + counts["downloading"]
+        )
+        return counts
 
     def owner_summaries(self, media_type: str | None = None) -> list[dict]:
         conditions = ["owner_id IS NOT NULL", "owner_id<>''"]
@@ -667,7 +828,11 @@ class FlowBatchStore:
         if not str(row.get("project_id") or "").strip():
             return False
         failure_code = str(row.get("failure_code") or "").strip().upper()
-        if failure_code in {"FLOW_GENERATION_REFUSED", "FLOW_PROFILE_DISABLED"}:
+        if failure_code in {
+            "FLOW_GENERATION_REFUSED",
+            "FLOW_GENERATION_BLOCKED",
+            "FLOW_PROFILE_DISABLED",
+        }:
             return False
         submission_state = str(row.get("submission_state") or "").strip().lower()
         if submission_state == "polling":
@@ -683,6 +848,7 @@ class FlowBatchStore:
             return False
         post_submit_markers = (
             "1080p",
+            "sau 10 phút",
             "sau 15 phút",
             "Gateway đã khởi động lại",
             "Target page, context or browser has been closed",
@@ -690,14 +856,21 @@ class FlowBatchStore:
         )
         return any(marker in error_text for marker in post_submit_markers)
 
-    def queued_for_account(self, account: str, limit: int = 5):
-        bounded = min(max(int(limit or 5), 1), 5)
+    def queued_for_account(self, account: str, limit: int | None = 5):
         with self._connect() as connection:
-            rows = connection.execute(
-                "SELECT * FROM flow_image_jobs WHERE account=? AND status='queued' "
-                "ORDER BY created_at, id LIMIT ?",
-                (str(account), bounded),
-            ).fetchall()
+            if limit is None:
+                rows = connection.execute(
+                    "SELECT * FROM flow_image_jobs WHERE account=? AND status='queued' "
+                    "ORDER BY created_at, id",
+                    (str(account),),
+                ).fetchall()
+            else:
+                bounded = max(1, int(limit or 5))
+                rows = connection.execute(
+                    "SELECT * FROM flow_image_jobs WHERE account=? AND status='queued' "
+                    "ORDER BY created_at, id LIMIT ?",
+                    (str(account), bounded),
+                ).fetchall()
         return [self._decode_references(self._dict(row)) for row in rows]
 
     def polling_for_account(

@@ -497,10 +497,13 @@ class ProxyManager:
     def _password_from_row(self, row) -> str:
         return self._decrypt(str(row["password_encrypted"] or ""))
 
-    def _public_row(self, row) -> dict:
-        assigned = self._conn.execute(
-            "SELECT COUNT(*) FROM accounts_meta WHERE proxy_id=?", (row["id"],)
-        ).fetchone()[0]
+    def _public_row(self, row, assigned_count: int | None = None) -> dict:
+        if assigned_count is None:
+            assigned = self._conn.execute(
+                "SELECT COUNT(*) FROM accounts_meta WHERE proxy_id=?", (row["id"],)
+            ).fetchone()[0]
+        else:
+            assigned = assigned_count
         return {
             "id": row["id"],
             "name": row["name"],
@@ -529,12 +532,23 @@ class ProxyManager:
 
     def list_public(self) -> list[dict]:
         with _DB_LOCK:
-            return [self._public_row(row) for row in self._conn.execute(
+            assigned_counts = {
+                str(r["proxy_id"]): int(r["cnt"] or 0)
+                for r in self._conn.execute(
+                    "SELECT proxy_id, COUNT(*) AS cnt FROM accounts_meta "
+                    "WHERE proxy_id IS NOT NULL AND proxy_id <> '' GROUP BY proxy_id"
+                ).fetchall()
+            }
+            rows = self._conn.execute(
                 "SELECT * FROM proxy_profiles ORDER BY updated_at DESC, name COLLATE NOCASE"
-            ).fetchall()]
+            ).fetchall()
+            return [
+                self._public_row(row, assigned_count=assigned_counts.get(row["id"], 0))
+                for row in rows
+            ]
 
-    def summary(self) -> dict:
-        items = self.list_public()
+    @staticmethod
+    def summary_from_items(items: list[dict]) -> dict:
         return {
             "total": len(items),
             "enabled": sum(1 for item in items if item["enabled"]),
@@ -543,6 +557,13 @@ class ProxyManager:
             "rotating": sum(1 for item in items if item["mode"] == "rotating"),
             "assigned": sum(item["assigned_profiles"] for item in items),
         }
+
+    def list_public_with_summary(self) -> tuple[list[dict], dict]:
+        items = self.list_public()
+        return items, self.summary_from_items(items)
+
+    def summary(self) -> dict:
+        return self.summary_from_items(self.list_public())
 
     def _upsert(self, fields: dict, password: str | None = None, proxy_id: str | None = None):
         normalized = self._validate_fields(fields)
@@ -1017,7 +1038,7 @@ class ProxyManager:
         name: str,
         api_key: str,
         location_id: str = "",
-        force_change: bool = True,
+        force_change: bool = False,
     ) -> tuple[str, dict]:
         """Create/update a managed profile backed by one ProxyFB API key."""
         key = _normalize_proxyfb_key(api_key)
@@ -1107,7 +1128,7 @@ class ProxyManager:
                     name=f"{prefix} {index}",
                     api_key=key,
                     location_id=location,
-                    force_change=True,
+                    force_change=False,
                 )
                 (created if action == "created" else updated).append(item)
             except Exception as exc:
@@ -1507,6 +1528,30 @@ class ProxyManager:
             "assignments": assignments,
         }
 
+    @staticmethod
+    def default_account_public() -> dict:
+        return {
+            "proxy_id": None,
+            "proxy_name": "Global mặc định",
+            "proxy_mode": "global",
+            "proxy_status": "default",
+            "proxy_endpoint": "",
+        }
+
+    def proxy_public_by_id(self) -> dict[str, dict]:
+        with _DB_LOCK:
+            rows = self._conn.execute("SELECT * FROM proxy_profiles").fetchall()
+            return {
+                str(row["id"]): {
+                    "proxy_id": row["id"],
+                    "proxy_name": row["name"],
+                    "proxy_mode": row["mode"],
+                    "proxy_status": row["status"] or "unknown",
+                    "proxy_endpoint": _proxy_url(dict(row)),
+                }
+                for row in rows
+            }
+
     def account_public(self, account: str) -> dict:
         with _DB_LOCK:
             row = self._conn.execute(
@@ -1515,13 +1560,7 @@ class ProxyManager:
             proxy_id = str(row["proxy_id"] or "") if row else ""
             proxy = self._row(proxy_id) if proxy_id else None
             if not proxy:
-                return {
-                    "proxy_id": None,
-                    "proxy_name": "Global mặc định",
-                    "proxy_mode": "global",
-                    "proxy_status": "default",
-                    "proxy_endpoint": "",
-                }
+                return self.default_account_public()
             return {
                 "proxy_id": proxy["id"],
                 "proxy_name": proxy["name"],
@@ -1612,13 +1651,37 @@ class ProxyManager:
             "message": message_text[:240],
         }
 
+    def _sync_proxyfb_for_test(self, row):
+        """Use the provider's current lease instead of a saved, expired IP."""
+        key = self._proxyfb_key_from_row(row)
+        endpoint = self._proxyfb_api_request(key, "getProxy")
+        if (str(row["host"] or ""), int(row["port"] or 0)) != (
+            endpoint["host"], endpoint["port"]
+        ) or abs(_seconds(row["proxy_timeout_at"]) - _seconds(endpoint.get("timeout_at"))) > 5:
+            return self._save_proxyfb_endpoint(
+                row, endpoint, requested_location=str(row["location_id"] or "")
+            )
+        return row
+
+    async def _test_proxyfb_dola_fallback(self, session, row, timeout: float) -> bool:
+        """Accept an endpoint that actually reaches the service it is used for."""
+        try:
+            proxy_url = _proxy_url(dict(row), self._password_from_row(row))
+            async with session.get(
+                DEFAULT_TEST_URL,
+                proxy=proxy_url,
+                timeout=aiohttp.ClientTimeout(total=max(2.0, float(timeout))),
+            ) as response:
+                return response.status < 500
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            return False
+
     async def _test_batch(self, rows: list, timeout: float) -> list[dict]:
-        """Check a group of rows with one multipart request to ProxyFB."""
+        """Check rows using ProxyFB's current one-proxy POST contract."""
         if not rows:
             return []
         prepared = []
         results: dict[str, dict] = {}
-        checker_type = "SOCKS5" if rows[0]["protocol"] == "SOCKS5" else "HTTP"
         for row in rows:
             try:
                 password = self._password_from_row(row)
@@ -1626,49 +1689,42 @@ class ProxyManager:
             except Exception as exc:
                 results[row["id"]] = self._checker_error(row, str(exc))
         if prepared:
-            try:
-                timeout_config = aiohttp.ClientTimeout(total=max(2.0, float(timeout)))
-                form = aiohttp.FormData()
-                form.add_field("proxies", "\n".join(line for _, line in prepared))
-                form.add_field("type", checker_type)
-                async with aiohttp.ClientSession(timeout=timeout_config) as session:
-                    async with session.post(PROXY_CHECK_URL, data=form) as response:
-                        if response.status >= 400:
-                            message = f"Proxy Checker trả về HTTP {response.status}."
-                            for row, _ in prepared:
-                                results[row["id"]] = self._checker_error(row, message)
-                        else:
-                            payload = json.loads(await response.text())
-                            raw_results = payload.get("results") if isinstance(payload, dict) else None
-                            if not isinstance(raw_results, list):
-                                raise RuntimeError("Proxy Checker trả về dữ liệu không hợp lệ.")
-                            for index, (row, _) in enumerate(prepared):
-                                item = raw_results[index] if index < len(raw_results) else None
-                                if not isinstance(item, dict):
-                                    results[row["id"]] = self._checker_error(
-                                        row, "Proxy Checker thiếu kết quả cho proxy này."
-                                    )
-                                    continue
-                                ok = str(item.get("status") or "").upper() == "OK"
-                                results[row["id"]] = {
-                                    "proxy_id": row["id"],
-                                    "ok": ok,
-                                    "status": "healthy" if ok else "error",
-                                    "message": "Proxy Checker xác nhận proxy hoạt động."
-                                    if ok else "Proxy Checker xác nhận proxy không hoạt động.",
-                                }
-            except asyncio.TimeoutError:
-                message = "Proxy Checker hết thời gian phản hồi."
-                for row, _ in prepared:
-                    results[row["id"]] = self._checker_error(row, message)
-            except aiohttp.ClientError as exc:
-                message = str(exc).strip() or "Không thể kết nối Proxy Checker."
-                for row, _ in prepared:
-                    results[row["id"]] = self._checker_error(row, message)
-            except Exception as exc:
-                message = str(exc).strip() or "Proxy Checker không trả về dữ liệu hợp lệ."
-                for row, _ in prepared:
-                    results[row["id"]] = self._checker_error(row, message)
+            timeout_config = aiohttp.ClientTimeout(total=max(2.0, float(timeout)))
+            semaphore = asyncio.Semaphore(TEST_CONCURRENCY)
+            async with aiohttp.ClientSession(timeout=timeout_config) as session:
+                async def check_one(row, line):
+                    async with semaphore:
+                        message = "Proxy Checker không xác nhận proxy hoạt động."
+                        ok = False
+                        try:
+                            form = aiohttp.FormData()
+                            form.add_field("proxy", line, content_type="text/plain")
+                            form.add_field("type", "SOCKS5" if row["protocol"] == "SOCKS5" else "HTTP")
+                            async with session.post(PROXY_CHECK_URL, data=form) as response:
+                                payload = await response.json(content_type=None)
+                                if response.status >= 400:
+                                    message = str(payload.get("error") or f"Proxy Checker trả về HTTP {response.status}.")
+                                else:
+                                    ok = str(payload.get("status") or "").upper() == "OK"
+                                    if ok:
+                                        message = "Proxy Checker xác nhận proxy hoạt động."
+                        except (asyncio.TimeoutError, aiohttp.ClientError, ValueError, AttributeError) as exc:
+                            message = str(exc).strip() or "Không thể kết nối Proxy Checker."
+                        if not ok and row["source"] == "proxyfb":
+                            ok = await self._test_proxyfb_dola_fallback(session, row, timeout)
+                            if ok:
+                                message = "Proxy kết nối được Dola dù ProxyFB Checker báo lỗi."
+                        return {
+                            "proxy_id": row["id"],
+                            "ok": ok,
+                            "status": "healthy" if ok else "error",
+                            "message": message,
+                        }
+
+                checked = await asyncio.gather(
+                    *(check_one(row, line) for row, line in prepared)
+                )
+                results.update({item["proxy_id"]: item for item in checked})
         return [results.get(row["id"], self._checker_error(row, "Không có kết quả kiểm tra.")) for row in rows]
 
     async def _test_row(self, row, target_url: str, timeout: float) -> dict:
@@ -1692,6 +1748,21 @@ class ProxyManager:
             raise ProxyValidationError("Chưa chọn proxy để kiểm tra.")
         if len(rows) > MAX_TEST_ITEMS:
             raise ProxyValidationError(f"Mỗi lần chỉ được kiểm tra tối đa {MAX_TEST_ITEMS} proxy.")
+        original_rows = rows
+        sync_errors = {}
+        sync_limit = asyncio.Semaphore(TEST_CONCURRENCY)
+        async def current_row(row):
+            if row["source"] != "proxyfb":
+                return row
+            try:
+                async with sync_limit:
+                    return await asyncio.to_thread(self._sync_proxyfb_for_test, row)
+            except Exception as exc:
+                sync_errors[row["id"]] = self._checker_error(row, str(exc))
+                return None
+
+        rows = await asyncio.gather(*(current_row(row) for row in rows))
+        rows = [row for row in rows if row is not None]
         # The checker accepts a newline-separated list. Keep HTTP/HTTPS and
         # SOCKS5 in separate batches because its ``type`` field is global to
         # one request, then restore the original profile order for the UI.
@@ -1707,7 +1778,12 @@ class ProxyManager:
             for group_result in grouped_results
             for result in group_result
         }
-        results = [by_id.get(row["id"], self._checker_error(row, "Không có kết quả kiểm tra.")) for row in rows]
+        results = [
+            sync_errors.get(row["id"])
+            or by_id.get(row["id"])
+            or self._checker_error(row, "Không có kết quả kiểm tra.")
+            for row in original_rows
+        ]
         checked_at = time.time()
         with _DB_LOCK:
             for result in results:

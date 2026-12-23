@@ -14,6 +14,7 @@ class LoginJobCollisionTests(unittest.IsolatedAsyncioTestCase):
             "_login_job_is_active",
             "_new_login_job",
             "_profile_sync_job_is_current",
+            "_profile_sync_targets",
             "_cancel_profile_sync_for_login",
             "_start_profile_sync",
         }
@@ -32,6 +33,7 @@ class LoginJobCollisionTests(unittest.IsolatedAsyncioTestCase):
             "LOGIN_TASKS": {},
             "PROFILE_SYNC_TASKS": self.sync_tasks,
             "ACTIVE_LOGIN_JOB_STATUSES": {"queued", "running"},
+            "_pool_account_by_name": lambda name: {"name": name, "muse_enabled": True},
         }
         exec(compile(ast.Module(body=functions, type_ignores=[]), "server.py", "exec"), scope)
         self.scope = scope
@@ -47,8 +49,8 @@ class LoginJobCollisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sync_tasks, {})
 
     async def test_close_sync_reserves_job_slot_before_coroutine_runs(self):
-        async def fake_sync(name, session, sync_id):
-            del name, session, sync_id
+        async def fake_sync(name, session, sync_id, targets=()):
+            del name, session, sync_id, targets
 
         self.scope["_run_profile_sync"] = fake_sync
         task = self.scope["_start_profile_sync"]("haicutene", {})

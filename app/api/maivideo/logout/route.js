@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { maivideoEndpoint, maivideoHeaders } from "@/lib/config";
+import { invalidateTaskAccessCache } from "@/lib/task-access";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -67,6 +68,7 @@ export async function POST(request) {
       headers: { "Cache-Control": "no-store" }
     }
   );
+  invalidateTaskAccessCache(request);
   clearAuthCookies(result, request);
   return result;
 }

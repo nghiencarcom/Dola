@@ -67,7 +67,7 @@ export async function POST(request) {
   } catch {
     return NextResponse.json({ error: "Body JSON không hợp lệ" }, { status: 400, headers: NO_CACHE });
   }
-  const name = String(body?.name || "Seedance API").trim();
+  const name = String(body?.name || "Muse & Flow API").trim();
   if (!name || name.length > 64) {
     return NextResponse.json({ error: "Tên API key cần từ 1 đến 64 ký tự" }, { status: 422, headers: NO_CACHE });
   }
