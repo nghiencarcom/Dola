@@ -118,6 +118,7 @@ from muse_batch import (
     _is_muse_thread_url,
     _navigate_muse_new_thread,
     _muse_upstream_video_failure,
+    reset_muse_agent_data,
     _build_muse_generation_instruction,
     _build_muse_reference_instruction,
     _visible_composer,
@@ -15925,6 +15926,8 @@ def _finish_muse_thread_url_retry(
 
 
 MUSE_REGION_RETRY_LIMIT = 5
+MUSE_REGION_RESET_COOLDOWN_SEC = 1800
+MUSE_REGION_RESET_LAST_AT: dict[str, float] = {}
 
 
 def _schedule_muse_profile_restriction_retry(row: dict) -> tuple[str, str]:
@@ -17219,16 +17222,43 @@ async def _run_muse_batch(
                     break
                 except MuseUnsupportedMediaError as exc:
                     if exc.profile_restricted:
-                        # A regional restriction blocks Muse coordination for
-                        # this profile entirely, across image and video jobs.
-                        pool.set_muse_enabled(account_name, False, reason=str(exc))
+                        reset_ok = False
+                        now_ts = time.time()
+                        if (
+                            context is not None
+                            and now_ts - MUSE_REGION_RESET_LAST_AT.get(account_name, 0.0) >= MUSE_REGION_RESET_COOLDOWN_SEC
+                        ):
+                            MUSE_REGION_RESET_LAST_AT[account_name] = now_ts
+                            reset_page = None
+                            try:
+                                reset_page = await context.new_page()
+                                reset_ok = await reset_muse_agent_data(reset_page, task_id=task_id)
+                            except Exception as reset_exc:
+                                print(
+                                    f"[muse-batch] region reset attempt error task={task_id} profile={account_name}: {str(reset_exc)[:160]}",
+                                    flush=True,
+                                )
+                            finally:
+                                if reset_page is not None:
+                                    try:
+                                        await reset_page.close()
+                                    except Exception:
+                                        pass
+                        if not reset_ok:
+                            # A regional restriction blocks Muse coordination for
+                            # this profile entirely, across image and video jobs.
+                            pool.set_muse_enabled(account_name, False, reason=str(exc))
                         outcome, detail = _schedule_muse_profile_restriction_retry(row)
                         if outcome == "retried":
                             batches_to_schedule = {batch_id}
                         else:
                             batches_to_schedule = set()
                             if outcome != "state_changed":
-                                retry_note = " Profile đã được tắt điều phối Muse để bạn kiểm tra thủ công."
+                                retry_note = (
+                                    " Đã tự động Reset Muse để giữ profile hoạt động."
+                                    if reset_ok
+                                    else " Profile đã được tắt điều phối Muse để bạn kiểm tra thủ công."
+                                )
                                 if outcome == "no_alternate_profile" and detail:
                                     retry_note += f" Không còn profile Muse khác phù hợp: {detail}"
                                 elif outcome == "retry_exhausted":
@@ -17241,26 +17271,26 @@ async def _run_muse_batch(
                                     finished_at=time.time(),
                                 )
 
-                        # Move all unsent jobs away from this profile, including
-                        # queued images and videos in other batches.
-                        queued_for_disabled_profile = muse_batch_store.queued_for_account(account_name)
-                        for queued_type in ("image", "video"):
-                            queued_rows = [
-                                item for item in queued_for_disabled_profile
-                                if str(item.get("media_type") or "") == queued_type
-                            ]
-                            if queued_rows:
-                                _reroute_queued_muse_rows(
-                                    queued_rows,
-                                    media_type=queued_type,
-                                    failed_profile_email=str(row.get("account_email") or account_name),
-                                    failed_profile_name=account_name,
-                                )
-                                batches_to_schedule.update(
-                                    str(item.get("batch_id") or "")
-                                    for item in queued_rows
-                                    if item.get("batch_id")
-                                )
+                        # Only move unsent jobs off this profile when Reset Muse did not succeed.
+                        if not reset_ok:
+                            queued_for_disabled_profile = muse_batch_store.queued_for_account(account_name)
+                            for queued_type in ("image", "video"):
+                                queued_rows = [
+                                    item for item in queued_for_disabled_profile
+                                    if str(item.get("media_type") or "") == queued_type
+                                ]
+                                if queued_rows:
+                                    _reroute_queued_muse_rows(
+                                        queued_rows,
+                                        media_type=queued_type,
+                                        failed_profile_email=str(row.get("account_email") or account_name),
+                                        failed_profile_name=account_name,
+                                    )
+                                    batches_to_schedule.update(
+                                        str(item.get("batch_id") or "")
+                                        for item in queued_rows
+                                        if item.get("batch_id")
+                                    )
                         for affected_batch_id in batches_to_schedule:
                             _schedule_muse_batch(affected_batch_id)
                     else:

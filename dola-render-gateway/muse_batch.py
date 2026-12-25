@@ -8119,3 +8119,125 @@ async def generate_muse_media(
         except Exception:
             pass
 
+
+async def reset_muse_agent_data(page, *, task_id: str = "") -> bool:
+    """Open Muse Settings -> Data controls -> Reset Muse and confirm by agent name."""
+
+    async def _click_with_fallback(locator) -> None:
+        try:
+            await locator.scroll_into_view_if_needed(timeout=4000)
+        except Exception:
+            pass
+        try:
+            await locator.click(timeout=8000)
+        except Exception:
+            await locator.click(timeout=5000, force=True)
+
+    try:
+        settings_trigger = page.locator("button[aria-label='Settings']").first
+        if not (await settings_trigger.count() and await settings_trigger.is_visible()):
+            await page.goto("https://muse.ai/", wait_until="domcontentloaded", timeout=60000)
+        wait_deadline = time.monotonic() + 15.0
+        while time.monotonic() < wait_deadline:
+            if await settings_trigger.count() and await settings_trigger.is_visible():
+                break
+            email_inp = page.locator("input[type='email'], input[inputmode='email']").first
+            if await email_inp.count() and await email_inp.is_visible():
+                return False
+            await page.wait_for_timeout(500)
+        if not (await settings_trigger.count() and await settings_trigger.is_visible()):
+            return False
+
+        await _click_with_fallback(settings_trigger)
+        await page.wait_for_timeout(800)
+        settings_item = page.locator(
+            "[role='menuitem']", has_text=re.compile(r"Settings|Cài đặt", re.I)
+        ).first
+        item_deadline = time.monotonic() + 5.0
+        while time.monotonic() < item_deadline:
+            if await settings_item.count() and await settings_item.is_visible():
+                break
+            await page.wait_for_timeout(300)
+        if not (await settings_item.count() and await settings_item.is_visible()):
+            return False
+        await _click_with_fallback(settings_item)
+
+        dialog = page.locator("[role='dialog']").last
+        dialog_deadline = time.monotonic() + 6.0
+        while time.monotonic() < dialog_deadline:
+            if await dialog.count() and await dialog.is_visible():
+                break
+            await page.wait_for_timeout(300)
+        if not (await dialog.count() and await dialog.is_visible()):
+            return False
+
+        data_controls = dialog.get_by_role(
+            "button", name=re.compile(r"Data controls|Kiểm soát dữ liệu", re.I)
+        ).first
+        if not (await data_controls.count() and await data_controls.is_visible()):
+            data_controls = dialog.get_by_text(
+                re.compile(r"Data controls|Kiểm soát dữ liệu", re.I)
+            ).first
+        if not (await data_controls.count() and await data_controls.is_visible()):
+            return False
+        await _click_with_fallback(data_controls)
+        await page.wait_for_timeout(1000)
+
+        reset_btn = dialog.get_by_role(
+            "button", name=re.compile(r"Reset Muse|Đặt lại Muse", re.I)
+        ).first
+        if not (await reset_btn.count() and await reset_btn.is_visible()):
+            return False
+        await _click_with_fallback(reset_btn)
+        await page.wait_for_timeout(1000)
+
+        confirm_dialog = page.locator("[role='dialog']").last
+        name_input = confirm_dialog.locator("input[aria-label*='Confirm' i], input").first
+        if not (await name_input.count() and await name_input.is_visible()):
+            return False
+        confirm_btn = confirm_dialog.locator(
+            "button[data-pel-click='settings_data_privacy_reset_confirm_click']"
+        ).first
+        if not await confirm_btn.count():
+            confirm_btn = confirm_dialog.get_by_role(
+                "button", name=re.compile(r"^(Reset|Đặt lại)$", re.I)
+            ).last
+
+        candidates: list[str] = []
+        placeholder = str(await name_input.get_attribute("placeholder") or "").strip()
+        if placeholder and "enter" not in placeholder.lower() and "name" not in placeholder.lower():
+            candidates.append(placeholder)
+        candidates.extend(["Muse", "Marlowe", "Pax"])
+
+        matched_agent = None
+        for candidate in dict.fromkeys(candidates):
+            await name_input.fill(candidate)
+            await page.wait_for_timeout(250)
+            if await confirm_btn.is_enabled():
+                matched_agent = candidate
+                break
+        if not matched_agent:
+            try:
+                await page.keyboard.press("Escape")
+            except Exception:
+                pass
+            return False
+
+        await _click_with_fallback(confirm_btn)
+        await page.wait_for_timeout(5000)
+        print(
+            f"[muse-batch] reset Muse data succeeded task={task_id or 'manual'} agent={matched_agent}",
+            flush=True,
+        )
+        return True
+    except Exception as exc:
+        print(
+            f"[muse-batch] reset Muse data failed task={task_id or 'manual'}: {str(exc)[:180]}",
+            flush=True,
+        )
+        try:
+            await page.keyboard.press("Escape")
+        except Exception:
+            pass
+        return False
+

@@ -1322,6 +1322,10 @@ class MuseConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 store._conn.close()
 
+    def test_region_reset_muse_helper_is_wired(self):
+        self.assertTrue(callable(server.reset_muse_agent_data))
+        self.assertGreater(server.MUSE_REGION_RESET_COOLDOWN_SEC, 0)
+
 
 class MusePublicApiTests(unittest.IsolatedAsyncioTestCase):
     def test_muse_jobs_require_their_own_flow_enable_flags(self):
