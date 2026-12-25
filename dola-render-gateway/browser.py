@@ -20,6 +20,7 @@ LAUNCH_ARGS = [
     "--metrics-recording-only",
     "--no-pings",
     "--mute-audio",
+    "--autoplay-policy=document-user-gesture-required",
     "--disk-cache-size=33554432",
     "--media-cache-size=33554432",
     "--renderer-process-limit=2",
@@ -155,6 +156,7 @@ async def launch_account_context(p, account: str, headless: bool = None,
     kwargs = {
         "headless": launch_headless,
         "args": args,
+        "reduced_motion": "reduce",
     }
     if use_extension:
         kwargs["ignore_default_args"] = ["--disable-extensions"]

@@ -20,6 +20,12 @@ from prompt_format import ensure_sketch_color_restoration
 
 MUSE_VIDEO_RENDER_TIMEOUT_SEC = 600
 MUSE_IMAGE_RENDER_TIMEOUT_SEC = 300
+try:
+    MUSE_RENDER_POLL_INTERVAL_MS = max(
+        1000, int(os.getenv("DOLA_MUSE_RENDER_POLL_INTERVAL_MS", "10000"))
+    )
+except (TypeError, ValueError):
+    MUSE_RENDER_POLL_INTERVAL_MS = 10000
 MUSE_UI_STEP_TIMEOUT_MS = 20_000
 MUSE_NEW_THREAD_LOAD_TIMEOUT_MS = 90_000
 MUSE_NEW_THREAD_NAVIGATION_RETRY_DELAY_MS = 5_000
@@ -7530,7 +7536,7 @@ async def generate_muse_media(
                 flush=True,
             )
         while time.monotonic() < deadline:
-            poll_delay_ms = 1500 if generation_finished else (2000 if stop_button_seen else 5000)
+            poll_delay_ms = 1500 if generation_finished else MUSE_RENDER_POLL_INTERVAL_MS
             await page.wait_for_timeout(poll_delay_ms)
             controls = await _muse_generation_control_state(page)
             if controls.get("stop") is True:

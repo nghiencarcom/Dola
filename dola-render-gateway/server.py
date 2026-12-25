@@ -427,7 +427,7 @@ FLOW_VIDEO_STEP_DELAY_MAX_MS = max(
     FLOW_VIDEO_STEP_DELAY_MIN_MS,
     int(os.getenv("FLOW_VIDEO_STEP_DELAY_MAX_MS", "5000")),
 )
-FLOW_POLL_INTERVAL_SEC = max(3, int(os.getenv("FLOW_POLL_INTERVAL_SEC", "5")))
+FLOW_POLL_INTERVAL_SEC = max(3, int(os.getenv("FLOW_POLL_INTERVAL_SEC", "10")))
 FLOW_VIDEO_POLL_TIMEOUT_SEC = 600
 FLOW_ALLOWED_MODELS = {
     "flow-nano-banana-3": "Nano Banana 3",
