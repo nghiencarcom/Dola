@@ -3020,6 +3020,37 @@ class MuseBatchStoreTests(unittest.TestCase):
             task = self.store.get(task_id)
             self.assertEqual((task["status"], task["submission_state"]), ("processing", "polling"))
 
+    def test_is_muse_auth_redirect_url_detects_external_login_hosts(self):
+        from muse_batch import _is_muse_auth_redirect_url
+        self.assertTrue(_is_muse_auth_redirect_url("https://auth.meta.com/"))
+        self.assertTrue(_is_muse_auth_redirect_url("https://auth.meta.com/login?next=/"))
+        self.assertTrue(_is_muse_auth_redirect_url("https://sub.auth.meta.com/"))
+        self.assertTrue(_is_muse_auth_redirect_url("https://accounts.google.com/ServiceLogin"))
+        self.assertFalse(_is_muse_auth_redirect_url("https://muse.ai/thread/new"))
+        self.assertFalse(_is_muse_auth_redirect_url("https://muse.ai/"))
+
+    def test_open_muse_new_thread_page_returns_immediately_on_auth_redirect(self):
+        import asyncio
+        from muse_batch import _navigate_muse_new_thread_with_deadline
+
+        class RedirectedPage:
+            url = "https://auth.meta.com/"
+
+            async def bring_to_front(self):
+                return None
+
+            async def goto(self, _url, **_kwargs):
+                return None
+
+            def locator(self, _selector):
+                return None
+
+            async def wait_for_timeout(self, _ms):
+                raise AssertionError("Should return immediately without waiting on auth redirect")
+
+        ok, detail = asyncio.run(_navigate_muse_new_thread_with_deadline(RedirectedPage(), "muse-auth-redirect", 1))
+        self.assertEqual((ok, detail), (True, ""))
+
 
 if __name__ == "__main__":
     unittest.main()

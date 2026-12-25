@@ -90,6 +90,16 @@ def _is_muse_site_url(value: str | None) -> bool:
     )
 
 
+def _is_muse_auth_redirect_url(value: str | None) -> bool:
+    """Detect external OAuth/login redirects so workers fail over instead of waiting 90s."""
+    parsed_url = urlparse(str(value or ""))
+    host = str(parsed_url.hostname or "").casefold()
+    return parsed_url.scheme in {"http", "https"} and (
+        host in {"auth.meta.com", "login.meta.com", "accounts.google.com"}
+        or host.endswith(".auth.meta.com")
+    )
+
+
 def _muse_page_route(value: str | None) -> str:
     """Return a safe page location for diagnostics without query-string data."""
     parsed_url = urlparse(str(value or ""))
@@ -298,6 +308,14 @@ async def _navigate_muse_new_thread_with_deadline(page, task_id: str, attempt: i
         )
         while time.monotonic() < deadline:
             current_url = str(page.url or "")
+            if _is_muse_auth_redirect_url(current_url):
+                print(
+                    f"[muse-batch] opened Muse new-thread page task={task_id} "
+                    f"attempt={attempt} route={_muse_page_route(current_url)} "
+                    f"goto_attempts={goto_attempts} composer=False login_screen=True",
+                    flush=True,
+                )
+                return True, ""
             if _is_muse_site_url(current_url):
                 try:
                     raw_body_text = await page.evaluate(
@@ -1007,6 +1025,9 @@ class MuseBatchStore:
         expected_account: str,
         next_account: str,
         next_email: str,
+        *,
+        max_retries: int = 1,
+        error_message: str = "Menu Chat Muse chưa khả dụng; đang thử profile Muse khác. Prompt chưa được gửi.",
     ) -> bool:
         """Move an unsent job to another profile if Muse's new-thread route fails."""
         expected_account = str(expected_account or "").strip()
@@ -1033,7 +1054,12 @@ class MuseBatchStore:
                 return False
             automatic_count = max(0, int(row["automatic_profile_retry_count"] or 0))
             refusal_count = max(0, int(row["prompt_refusal_retry_count"] or 0))
-            if max(automatic_count, refusal_count) >= 1:
+            try:
+                retry_limit = max(1, int(max_retries))
+            except (TypeError, ValueError):
+                retry_limit = 1
+            current_retry_count = max(automatic_count, refusal_count)
+            if current_retry_count >= retry_limit:
                 return False
             tried_accounts = []
             for field in ("automatic_profile_tried_accounts", "prompt_refusal_tried_accounts"):
@@ -1051,15 +1077,17 @@ class MuseBatchStore:
                 "UPDATE muse_batch_tasks SET status='queued', submission_state='queued', "
                 "account=?, account_email=?, submitted_prompt=NULL, conversation_url=NULL, "
                 "selected_artifact_label=NULL, result_url=NULL, "
-                "error='Menu Chat Muse chưa khả dụng; đang thử profile Muse khác. Prompt chưa được gửi.', "
+                "error=?, "
                 "failure_code=NULL, started_at=NULL, finished_at=NULL, "
-                "automatic_profile_retry_count=1, automatic_profile_tried_accounts=? "
+                "automatic_profile_retry_count=?, automatic_profile_tried_accounts=? "
                 "WHERE id=? AND account=? AND status='submitting' AND submission_state='preparing' "
                 "AND automatic_profile_retry_count=? AND prompt_refusal_retry_count=? "
                 "AND submitted_prompt IS NULL AND conversation_url IS NULL",
                 (
                     next_account,
                     next_email,
+                    str(error_message or "Menu Chat Muse chưa khả dụng; đang thử profile Muse khác. Prompt chưa được gửi.")[:500],
+                    current_retry_count + 1,
                     json.dumps(tried_accounts, ensure_ascii=False),
                     str(task_id),
                     expected_account,
@@ -1613,6 +1641,21 @@ class MuseBatchStore:
                 ).fetchall()
         return [self._serialize(row) for row in rows]
 
+    _COMPACT_RECENT_COLUMNS = (
+        "id, batch_id, account, account_email, media_type, "
+        "substr(prompt, 1, 260) AS prompt, '' AS submitted_prompt, "
+        "status, result_url, error, failure_code, "
+        "created_at, started_at, finished_at, "
+        "owner_id, duration, ratio, reference_images, "
+        "'[]' AS reference_image_names, reference_image_mode, "
+        "'' AS character_color_description, assignment_mode, submission_state, "
+        "conversation_url, prompt_refusal_retry_count, prompt_refusal_tried_accounts, "
+        "automatic_profile_retry_count, automatic_profile_tried_accounts, "
+        "poll_recovery_count, reference_image_retry_count, reference_image_tried_accounts, "
+        "selected_artifact_label, billing_reservation_id, billing_job_id, "
+        "billing_quantity, billing_chargeable, billing_status, reused_from_task_id"
+    )
+
     def recent(
         self,
         limit: int = 100,
@@ -1622,6 +1665,8 @@ class MuseBatchStore:
         status: str | None = None,
         created_after: float | None = None,
         created_before: float | None = None,
+        search: str | None = None,
+        compact: bool = False,
     ):
         page_limit = max(1, min(500, int(limit)))
         page_offset = max(0, int(offset or 0))
@@ -1645,11 +1690,22 @@ class MuseBatchStore:
         if created_before is not None:
             conditions.append("created_at < ?")
             params.append(float(created_before))
+        normalized_search = str(search or "").strip()[:200]
+        if normalized_search:
+            like_pattern = f"%{normalized_search}%"
+            conditions.append(
+                "(LOWER(COALESCE(id, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(prompt, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(account_email, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(account, '')) LIKE LOWER(?))"
+            )
+            params.extend([like_pattern] * 4)
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
         params.extend([page_limit, page_offset])
+        select_cols = self._COMPACT_RECENT_COLUMNS if compact else "*"
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM muse_batch_tasks" + where +
+                f"SELECT {select_cols} FROM muse_batch_tasks" + where +
                 " ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?",
                 params,
             ).fetchall()
@@ -1661,6 +1717,7 @@ class MuseBatchStore:
         media_type: str | None = None,
         created_after: float | None = None,
         created_before: float | None = None,
+        search: str | None = None,
     ) -> dict[str, int]:
         conditions = []
         params = []
@@ -1678,6 +1735,16 @@ class MuseBatchStore:
         if created_before is not None:
             conditions.append("created_at < ?")
             params.append(float(created_before))
+        normalized_search = str(search or "").strip()[:200]
+        if normalized_search:
+            like_pattern = f"%{normalized_search}%"
+            conditions.append(
+                "(LOWER(COALESCE(id, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(prompt, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(account_email, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(account, '')) LIKE LOWER(?))"
+            )
+            params.extend([like_pattern] * 4)
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
         counts = {
             "total": 0,
@@ -1771,6 +1838,7 @@ class MuseBatchStore:
         status: str | None = None,
         created_after: float | None = None,
         created_before: float | None = None,
+        search: str | None = None,
     ) -> int:
         conditions = []
         params = []
@@ -1792,6 +1860,16 @@ class MuseBatchStore:
         if created_before is not None:
             conditions.append("created_at < ?")
             params.append(float(created_before))
+        normalized_search = str(search or "").strip()[:200]
+        if normalized_search:
+            like_pattern = f"%{normalized_search}%"
+            conditions.append(
+                "(LOWER(COALESCE(id, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(prompt, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(account_email, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(account, '')) LIKE LOWER(?))"
+            )
+            params.extend([like_pattern] * 4)
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
         with self._lock:
             row = self._conn.execute(
@@ -1958,6 +2036,74 @@ class MuseBatchStore:
         with self._lock, self._conn:
             rows = self._conn.execute(f"SELECT * FROM muse_batch_tasks WHERE {where}", params).fetchall()
             self._conn.execute(f"DELETE FROM muse_batch_tasks WHERE {where}", params)
+        return [self._serialize(row) for row in rows]
+
+    def delete_expired_images(self, cutoff_timestamp: float, limit: int = 500) -> list[dict]:
+        """Remove up to ``limit`` terminal Muse image rows older than ``cutoff_timestamp``."""
+        batch_limit = max(1, int(limit))
+        cutoff = float(cutoff_timestamp)
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                "SELECT * FROM muse_batch_tasks "
+                "WHERE media_type='image' "
+                "AND status IN ('completed', 'failed', 'cancelled') "
+                "AND COALESCE(finished_at, created_at) < ? "
+                "AND (COALESCE(billing_reservation_id, '')='' OR billing_status IN ('committed', 'released')) "
+                "ORDER BY COALESCE(finished_at, created_at) ASC, id ASC "
+                "LIMIT ?",
+                (cutoff, batch_limit),
+            ).fetchall()
+            if rows:
+                ids = [row["id"] for row in rows]
+                placeholders = ",".join("?" for _ in ids)
+                self._conn.execute(f"DELETE FROM muse_batch_tasks WHERE id IN ({placeholders})", ids)
+        return [self._serialize(row) for row in rows]
+
+    def delete_matching_images(
+        self,
+        *,
+        owner_id: str | None = None,
+        status: str = "all",
+        search: str = "",
+        limit: int = 500,
+    ) -> list[dict]:
+        """Remove up to ``limit`` terminal Muse image rows matching the given filters."""
+        batch_limit = max(1, int(limit))
+        normalized_status = str(status or "all").strip().lower()
+        normalized_search = str(search or "").strip()[:200]
+        where = (
+            "media_type='image' "
+            "AND (COALESCE(billing_reservation_id, '')='' OR billing_status IN ('committed', 'released'))"
+        )
+        params: list[object] = []
+        if normalized_status in {"completed", "failed", "cancelled"}:
+            where += " AND status=?"
+            params.append(normalized_status)
+        else:
+            where += " AND status IN ('completed', 'failed', 'cancelled')"
+        if owner_id == "unassigned":
+            where += " AND COALESCE(owner_id, '')=''"
+        elif owner_id:
+            where += " AND owner_id=?"
+            params.append(owner_id)
+        if normalized_search:
+            like_pattern = f"%{normalized_search}%"
+            where += (
+                " AND (LOWER(COALESCE(id, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(prompt, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(account_email, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(account, '')) LIKE LOWER(?))"
+            )
+            params.extend([like_pattern] * 4)
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                f"SELECT * FROM muse_batch_tasks WHERE {where} ORDER BY created_at ASC, id ASC LIMIT ?",
+                [*params, batch_limit],
+            ).fetchall()
+            if rows:
+                ids = [row["id"] for row in rows]
+                placeholders = ",".join("?" for _ in ids)
+                self._conn.execute(f"DELETE FROM muse_batch_tasks WHERE id IN ({placeholders})", ids)
         return [self._serialize(row) for row in rows]
 
     def profile_usage(self) -> dict[str, dict[str, float | int]]:
@@ -2657,8 +2803,8 @@ def _check_muse_video_limit(response: str, instruction: str = "") -> None:
         r"(?:reached|hit|exceeded|used up) (?:your |the )?(?:weekly|7[- ]day) video (?:generation |creation )?(?:limit|quota)|"
         r"(?:reached|hit|exceeded) (?:your |the )?weekly (?:limit|quota) (?:for|on) video|"
         r"weekly video (?:generation |creation )?(?:limit|quota) (?:has been |is )?(?:reached|exceeded|exhausted)|"
-        r"(?:giới hạn|hạn mức|lượt|ngân sách) tạo video (?:trong 7 ngày|hàng tuần|tuần này) (?:đã )?(?:hết|cạn)|"
-        r"(?:hết|chạm|đạt) (?:giới hạn|hạn mức|lượt|ngân sách) tạo video (?:trong 7 ngày|hàng tuần|tuần này)",
+        r"(?:giới hạn|hạn mức|lượt|ngân sách) tạo video (?:trong 7 ngày(?:\s+qua)?|hàng tuần|tuần này) (?:đã )?(?:hết|cạn)|"
+        r"(?:hết|chạm|đạt) (?:giới hạn|hạn mức|lượt|ngân sách) tạo video (?:trong 7 ngày(?:\s+qua)?|hàng tuần|tuần này)",
         response,
     )
     if limit and limit.group() not in instruction:
@@ -7209,7 +7355,7 @@ async def generate_muse_media(
                     break
             except Exception:
                 continue
-        if _muse_login_screen_visible(body_text) or sign_in_input_visible:
+        if _is_muse_auth_redirect_url(page.url) or _muse_login_screen_visible(body_text) or sign_in_input_visible:
             raise MuseLoginRequiredError(
                 "Tài khoản được Gateway chọn chưa đăng nhập Muse. Hãy đăng nhập Muse trong Chromium của tài khoản tại Tài khoản Seedance rồi gửi lại batch."
             )
@@ -7836,13 +7982,24 @@ async def generate_muse_media(
             except Exception:
                 text = ""
             _check_muse_disconnected_screen(text)
-            current_response = _latest_turn_response(text, match_instruction, fallback_prompt=prompt)
-            if _muse_prompt_clarification_visible(text, match_instruction, instruction, prompt):
+            chat_text = text
+            try:
+                scoped_chat = await page.evaluate("""() => (
+                    document.querySelector('[aria-label="Chat messages"]') ||
+                    document.querySelector('[aria-label="Chat thread"]')
+                )?.innerText || ''""")
+                if isinstance(scoped_chat, str) and scoped_chat.strip():
+                    chat_text = scoped_chat.lower()
+            except Exception:
+                pass
+            chat_tail = chat_text[-3000:]
+            current_response = _latest_turn_response(chat_text, match_instruction, fallback_prompt=prompt)
+            if _muse_prompt_clarification_visible(chat_text, match_instruction, instruction, prompt):
                 raise MusePromptIncompleteError(
                     "Muse yêu cầu gửi lại đầy đủ prompt hoặc ảnh tham chiếu; "
                     "Gateway dừng tác vụ và không tự trả lời thay bạn."
                 )
-            if _muse_profile_region_restricted(current_response) or _muse_profile_region_restricted(text[-3000:]):
+            if _muse_profile_region_restricted(current_response) or _muse_profile_region_restricted(chat_tail):
                 raise MuseUnsupportedMediaError(
                     "Muse báo tính năng tạo media không khả dụng cho profile này do giới hạn "
                     "quốc gia/khu vực. Gateway sẽ tắt điều phối Muse ở profile này và thử profile khác.",
@@ -7851,24 +8008,24 @@ async def generate_muse_media(
             if _muse_credit_exhausted(current_response):
                 raise MuseCreditExhaustedError(current_response)
             if media_type == "video" and not artifact_opened and not selected_artifact_label:
-                _check_muse_video_limit(current_response, _normalize_muse_text(match_instruction))
+                _check_muse_video_limit(current_response or chat_tail, _normalize_muse_text(match_instruction))
             if media_type == "video" and (
-                _muse_upstream_video_failure(current_response) or _muse_upstream_video_failure(text[-3000:])
+                _muse_upstream_video_failure(current_response) or _muse_upstream_video_failure(chat_tail)
             ):
-                raise MuseUpstreamGenerationError(current_response or text[-3000:])
+                raise MuseUpstreamGenerationError(current_response or chat_tail)
             if media_type == "video" and (
-                _muse_reference_image_refusal(current_response) or _muse_reference_image_refusal(text[-3000:])
+                _muse_reference_image_refusal(current_response) or _muse_reference_image_refusal(chat_tail)
             ):
-                raise MuseReferenceImageRefusalError(current_response or text[-3000:])
+                raise MuseReferenceImageRefusalError(current_response or chat_tail)
             if media_type == "image" and not artifact_opened and not selected_artifact_label and _image_blocked_without_output(
                 current_response, match_instruction
             ):
                 raise MuseImageSafetyBlockError(response_excerpt=current_response)
             if media_type == "image" and (
-                _muse_video_refusal_kind(current_response) or _muse_video_refusal_kind(text[-3000:])
+                _muse_video_refusal_kind(current_response) or _muse_video_refusal_kind(chat_tail)
             ) == "request_refused":
-                raise MusePromptRefusalError(current_response or text[-3000:])
-            if media_type == "image" and any(phrase in (current_response or text[-3000:]) for phrase in (
+                raise MusePromptRefusalError(current_response or chat_tail)
+            if media_type == "image" and any(phrase in (current_response or chat_tail) for phrase in (
                 "can't generate image", "cannot generate image", "can't create image",
                 "cannot create image", "image generation isn't available",
                 "image generation is not available",
@@ -7878,13 +8035,24 @@ async def generate_muse_media(
                 )
             norm_instruction = _normalize_muse_text(match_instruction)
             failure_surface = current_response or ""
-            if failure_surface and any(
-                phrase in failure_surface and phrase not in norm_instruction
-                for phrase in (
-                    "couldn't create", "could not create", "something went wrong", "try again later",
-                    "failed to generate", "unable to generate",
+            if (
+                failure_surface
+                and not artifact_opened
+                and not selected_artifact_label
+                and not candidates
+                and any(
+                    phrase in failure_surface and phrase not in norm_instruction
+                    for phrase in (
+                        "couldn't create", "could not create", "something went wrong", "try again later",
+                        "failed to generate", "unable to generate",
+                    )
                 )
             ):
+                print(
+                    f"[muse-batch] generic media failure task={task_id} media_type={media_type} "
+                    f"excerpt={failure_surface[:240]!r}",
+                    flush=True,
+                )
                 raise MuseGenerationError("Muse chưa tạo được media; hãy kiểm tra phản hồi trên profile rồi thử lại.")
             elapsed = max(0, int(timeout_sec - max(0, deadline - time.monotonic())))
             if time.monotonic() - last_progress_log >= 30:

@@ -31,7 +31,7 @@ export async function POST(request) {
   const referenceMode = String(body?.reference_mode || "ingredients").trim().toLowerCase();
   const accountEmail = String(body?.account_email || "").trim();
   if (!prompt) return NextResponse.json({ error: "Hãy nhập prompt tạo video." }, { status: 422 });
-  if (prompt.length > 12000) return NextResponse.json({ error: "Prompt Flow tối đa 12.000 ký tự." }, { status: 422 });
+  if (prompt.length > 20000) return NextResponse.json({ error: "Prompt Flow tối đa 20.000 ký tự." }, { status: 422 });
   if (!Number.isInteger(duration) || duration < 5 || duration > 15) return NextResponse.json({ error: "Thời lượng Omni 1.2 Flash chỉ hỗ trợ từ 5s đến 15s." }, { status: 422 });
   if (resolution !== "720p") return NextResponse.json({ error: "Luồng Google Flow hiện chỉ cấu hình 720p." }, { status: 422 });
   if (accountEmail && !/^\S+@\S+\.\S+$/.test(accountEmail)) {
@@ -78,7 +78,7 @@ export async function POST(request) {
       if (generationReferences.length !== references.length) {
         throw new Error(`MaiVideo trả về thiếu ảnh chì (${generationReferences.length}/${references.length}).`);
       }
-      generationPrompt = ensureSketchColorRestoration(prompt, characterColorDescription, 12000);
+      generationPrompt = ensureSketchColorRestoration(prompt, characterColorDescription, 20000);
     } catch (error) {
       const status = error instanceof MaiVideoImageGenerationError
         ? Math.min(Math.max(Number(error.status) || 502, 400), 599)

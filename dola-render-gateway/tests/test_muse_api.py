@@ -21,10 +21,10 @@ from muse_batch import (
 
 
 class MuseConcurrencyTests(unittest.IsolatedAsyncioTestCase):
-    async def test_disconnected_worker_disables_muse_but_regular_login_error_does_not(self):
-        for error, should_disable in (
-            (server.MuseProfileDisconnectedError("Muse is disconnected"), True),
-            (server.MuseLoginRequiredError("Please sign in"), False),
+    async def test_disconnected_and_login_required_workers_disable_muse(self):
+        for error, expected_code in (
+            (server.MuseProfileDisconnectedError("Muse is disconnected"), "MUSE_PROFILE_DISCONNECTED"),
+            (server.MuseLoginRequiredError("Please sign in"), None),
         ):
             with self.subTest(error=type(error).__name__), tempfile.TemporaryDirectory() as directory:
                 store = MuseBatchStore(str(Path(directory) / "muse.db"))
@@ -54,15 +54,12 @@ class MuseConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                         patch.object(server, "MUSE_GENERATION_SEMAPHORE", asyncio.Semaphore(1)),
                     ):
                         await server._run_muse_batch("disconnect-batch", "profile-check", ["disconnect-check"])
-                        if should_disable:
-                            enabled.assert_called_once_with("profile-check", False, reason="Muse is disconnected")
-                        else:
-                            enabled.assert_not_called()
+                        enabled.assert_called_once_with("profile-check", False, reason=str(error))
                         login.assert_called_once_with("profile-check", False)
                         generate.assert_not_awaited()
                         row = store.get("disconnect-check")
                         self.assertEqual(row["status"], "failed")
-                        self.assertEqual(row["failure_code"], "MUSE_PROFILE_DISCONNECTED" if should_disable else None)
+                        self.assertEqual(row["failure_code"], expected_code)
                 finally:
                     store._conn.close()
 
@@ -1258,6 +1255,73 @@ class MuseConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 store._conn.close()
 
+    def test_region_restriction_retry_rotates_multiple_profiles_up_to_limit(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = MuseBatchStore(str(Path(temp_dir) / "muse.db"))
+            try:
+                store.create_many([{
+                    "id": "muse-region-multi-retry",
+                    "batch_id": "batch-region-multi-retry",
+                    "account": "profile-a",
+                    "account_email": "a@example.com",
+                    "media_type": "video",
+                    "prompt": "A test video",
+                }])
+                accounts = [
+                    {
+                        "name": f"profile-{ch}",
+                        "google_email": f"{ch}@example.com",
+                        "muse_enabled": True,
+                        "muse_login_ok": True,
+                        "muse_video_enabled": True,
+                        "busy": False,
+                    }
+                    for ch in ("a", "b", "c", "d", "e", "f", "g")
+                ]
+                with (
+                    patch.object(server, "muse_batch_store", store),
+                    patch.object(server.pool, "list_accounts", return_value=accounts),
+                ):
+                    expected_sequence = ["b", "c", "d", "e", "f"]
+                    current_name = "profile-a"
+                    for idx, next_ch in enumerate(expected_sequence, start=1):
+                        store.claim_for_account("muse-region-multi-retry", current_name)
+                        store.mark_submission_sending(
+                            "muse-region-multi-retry",
+                            "full prompt",
+                            f"https://muse.ai/thread/region-multi-{idx}",
+                        )
+                        store.mark_prompt_sent(
+                            "muse-region-multi-retry",
+                            f"https://muse.ai/thread/region-multi-{idx}",
+                        )
+                        outcome, selected = server._schedule_muse_profile_restriction_retry(
+                            store.get("muse-region-multi-retry")
+                        )
+                        self.assertEqual((outcome, selected), ("retried", f"{next_ch}@example.com"))
+                        retried = store.get("muse-region-multi-retry")
+                        self.assertEqual(retried["automatic_profile_retry_count"], idx)
+                        current_name = f"profile-{next_ch}"
+                        self.assertEqual(retried["account"], current_name)
+
+                    # Once MUSE_REGION_RETRY_LIMIT (5) is reached, return retry_exhausted.
+                    store.claim_for_account("muse-region-multi-retry", current_name)
+                    store.mark_submission_sending(
+                        "muse-region-multi-retry",
+                        "full prompt",
+                        "https://muse.ai/thread/region-multi-final",
+                    )
+                    store.mark_prompt_sent(
+                        "muse-region-multi-retry",
+                        "https://muse.ai/thread/region-multi-final",
+                    )
+                    outcome, selected = server._schedule_muse_profile_restriction_retry(
+                        store.get("muse-region-multi-retry")
+                    )
+                    self.assertEqual((outcome, selected), ("retry_exhausted", ""))
+            finally:
+                store._conn.close()
+
 
 class MusePublicApiTests(unittest.IsolatedAsyncioTestCase):
     def test_muse_jobs_require_their_own_flow_enable_flags(self):
@@ -2344,6 +2408,62 @@ class MuseBulkDeleteApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(row["failure_code"], "MUSE_VIDEO_DAILY_LIMIT")
                 self.assertEqual(row["error"], server._muse_video_unavailable_message(accounts))
                 self.assertIn("giờ Việt Nam", row["error"])
+            finally:
+                store._conn.close()
+
+    def test_chat_switcher_retry_allows_up_to_pre_submit_profile_retry_limit(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = MuseBatchStore(str(Path(temp_dir) / "muse.db"))
+            try:
+                store.create_many([{
+                    "id": "muse-presubmit-limit",
+                    "batch_id": "batch-presubmit-limit",
+                    "account": "profile-0",
+                    "account_email": "p0@example.com",
+                    "media_type": "video",
+                    "prompt": "A calm river at sunset",
+                    "duration": 10,
+                    "ratio": "16:9",
+                }])
+                accounts = [
+                    {
+                        "name": f"profile-{idx}",
+                        "google_email": f"p{idx}@example.com",
+                        "muse_enabled": True,
+                        "muse_login_ok": True,
+                        "muse_video_enabled": True,
+                        "busy": False,
+                    }
+                    for idx in range(server.MUSE_PRE_SUBMIT_PROFILE_RETRY_LIMIT + 3)
+                ]
+                with (
+                    patch.object(server, "muse_batch_store", store),
+                    patch.object(server.pool, "list_accounts", return_value=accounts),
+                ):
+                    for attempt in range(1, server.MUSE_PRE_SUBMIT_PROFILE_RETRY_LIMIT + 1):
+                        store.update(
+                            "muse-presubmit-limit",
+                            status="submitting",
+                            submission_state="preparing",
+                        )
+                        outcome, selected = server._schedule_muse_chat_switcher_retry(
+                            store.get("muse-presubmit-limit")
+                        )
+                        self.assertEqual(outcome, "retried")
+                        self.assertTrue(selected.endswith("@example.com"))
+                        self.assertEqual(
+                            store.get("muse-presubmit-limit")["automatic_profile_retry_count"],
+                            attempt,
+                        )
+                    store.update(
+                        "muse-presubmit-limit",
+                        status="submitting",
+                        submission_state="preparing",
+                    )
+                    outcome, selected = server._schedule_muse_chat_switcher_retry(
+                        store.get("muse-presubmit-limit")
+                    )
+                    self.assertEqual((outcome, selected), ("retry_exhausted", ""))
             finally:
                 store._conn.close()
 

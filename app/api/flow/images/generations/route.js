@@ -23,8 +23,8 @@ export async function POST(request) {
   if (!prompt) {
     return NextResponse.json({ error: "Hãy nhập một prompt để tạo ảnh Flow." }, { status: 422, headers: NO_CACHE });
   }
-  if (prompt.length > 12000) {
-    return NextResponse.json({ error: "Prompt Flow tối đa 12.000 ký tự." }, { status: 422, headers: NO_CACHE });
+  if (prompt.length > 20000) {
+    return NextResponse.json({ error: "Prompt Flow tối đa 20.000 ký tự." }, { status: 422, headers: NO_CACHE });
   }
 
   const access = await resolveTaskAccess(request);

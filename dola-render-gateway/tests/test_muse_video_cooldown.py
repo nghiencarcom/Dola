@@ -47,6 +47,13 @@ class VideoCooldownTests(unittest.TestCase):
             pool._conn.close()
             pool = BrowserPool(folder, db_path=db)
             self.addCleanup(pool._conn.close)
+            # Setting muse_login_status(False) must also disable muse_enabled.
+            pool.create_manual_profile("logged_out", muse_enabled=True)
+            pool.set_muse_login_status("logged_out", False)
+            logged_out = pool.get_account("logged_out")
+            self.assertFalse(logged_out["muse_login_ok"])
+            self.assertFalse(logged_out["muse_enabled"])
+            self.assertTrue(logged_out["muse_disabled_reason"])
             with patch("browser_pool.time.time", return_value=1900):
                 self.assertEqual(pool.pause_muse_video_until("sample", 1950), 2000)
                 record = pool.get_account("sample")
@@ -169,3 +176,17 @@ class VideoCooldownTests(unittest.TestCase):
         self.assertEqual(submit.exception.detail, expected)
         self.assertEqual(retry.exception.detail, expected)
         self.assertIn("chưa có thời gian dự kiến", server._muse_video_unavailable_message([]))
+
+    def test_weekly_limit_matches_live_qiguaige_reply_with_curly_apostrophe_and_vietnamese_phrase(self):
+        reply = (
+            "You’ve reached your weekly video generation limit. Upgrade now to create more videos.\n"
+            "Upgrade\n"
+            "Video chưa render được lần này — hạn mức tạo video trong 7 ngày qua đã hết, "
+            "nên chưa có file MP4 10 giây, 9:16 để gửi."
+        )
+        with self.assertRaises(muse.MuseVideoWeeklyLimitError):
+            muse._check_muse_video_limit(reply)
+        with self.assertRaises(muse.MuseVideoWeeklyLimitError):
+            muse._check_muse_video_limit(
+                "Video chưa render được lần này — hạn mức tạo video trong 7 ngày qua đã hết."
+            )

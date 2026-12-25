@@ -452,6 +452,349 @@ class FlowPollOnlyWorkerAndApiTests(unittest.IsolatedAsyncioTestCase):
                 "https://cdn.example.com/done.mp4",
             )
 
+    def test_retry_after_pre_submit_error_switches_profiles_until_limit_and_blocks_sending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_store = FlowBatchStore(Path(tmp) / "tasks.db")
+            temp_store.create_many([
+                {
+                    "id": "img-presubmit",
+                    "batch_id": "b1",
+                    "account": "acc-1",
+                    "account_email": "1@example.com",
+                    "prompt": "Coffee cup",
+                    "model": "flow-nano-banana-2-1",
+                    "media_type": "image",
+                    "project_id": "proj-1",
+                },
+                {
+                    "id": "img-sending",
+                    "batch_id": "b1",
+                    "account": "acc-1",
+                    "account_email": "1@example.com",
+                    "prompt": "Tea cup",
+                    "model": "flow-nano-banana-2-1",
+                    "media_type": "image",
+                    "project_id": "proj-2",
+                },
+                {
+                    "id": "img-processing",
+                    "batch_id": "b1",
+                    "account": "acc-1",
+                    "account_email": "1@example.com",
+                    "prompt": "Bowl",
+                    "model": "flow-nano-banana-2-1",
+                    "media_type": "image",
+                    "project_id": "proj-3",
+                },
+            ])
+            temp_store.update("img-presubmit", status="submitting", submission_state="submitting")
+            temp_store.update("img-sending", status="submitting", submission_state="sending")
+            temp_store.update("img-processing", status="processing", submission_state="polling")
+
+            self.assertFalse(
+                temp_store.retry_after_pre_submit_error(
+                    "img-sending", "acc-1", "acc-2", "2@example.com", "after click"
+                )
+            )
+            self.assertFalse(
+                temp_store.retry_after_pre_submit_error(
+                    "img-processing", "acc-1", "acc-2", "2@example.com", "polling"
+                )
+            )
+
+            # Cannot retry onto an already-tried profile.
+            self.assertTrue(
+                temp_store.retry_after_pre_submit_error(
+                    "img-presubmit", "acc-1", "acc-2", "2@example.com", "switch 1"
+                )
+            )
+            row = temp_store.get("img-presubmit")
+            self.assertEqual(row["status"], "queued")
+            self.assertEqual(row["account"], "acc-2")
+            self.assertEqual(row["project_id"], "")
+            self.assertEqual(row["submission_state"], "queued")
+            self.assertEqual(row["profile_retry_count"], 1)
+            self.assertEqual(row["profile_tried_accounts"], ["acc-1", "acc-2"])
+            self.assertFalse(
+                temp_store.retry_after_pre_submit_error(
+                    "img-presubmit", "acc-2", "acc-1", "1@example.com", "duplicate"
+                )
+            )
+
+            # Remaining switches up to MAX_PRE_SUBMIT_PROFILE_SWITCHES (3).
+            self.assertTrue(
+                temp_store.retry_after_pre_submit_error(
+                    "img-presubmit", "acc-2", "acc-3", "3@example.com", "switch 2"
+                )
+            )
+            self.assertTrue(
+                temp_store.retry_after_pre_submit_error(
+                    "img-presubmit", "acc-3", "acc-4", "4@example.com", "switch 3"
+                )
+            )
+            self.assertFalse(
+                temp_store.retry_after_pre_submit_error(
+                    "img-presubmit", "acc-4", "acc-5", "5@example.com", "over limit"
+                )
+            )
+            self.assertEqual(temp_store.get("img-presubmit")["profile_retry_count"], 3)
+
+    async def test_handle_flow_pre_submit_error_requeues_or_fails_safely(self):
+        from fastapi import HTTPException
+
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_store = FlowBatchStore(Path(tmp) / "tasks.db")
+            temp_store.create_many([
+                {
+                    "id": "job-pre",
+                    "batch_id": "b1",
+                    "account": "moinhauhue",
+                    "account_email": "moin@example.com",
+                    "prompt": "Coffee cup",
+                    "model": "flow-nano-banana-2-1",
+                    "media_type": "image",
+                    "project_id": "",
+                },
+                {
+                    "id": "job-sending",
+                    "batch_id": "b1",
+                    "account": "moinhauhue",
+                    "account_email": "moin@example.com",
+                    "prompt": "Coffee cup",
+                    "model": "flow-nano-banana-2-1",
+                    "media_type": "image",
+                    "project_id": "",
+                },
+                {
+                    "id": "job-no-other",
+                    "batch_id": "b1",
+                    "account": "moinhauhue",
+                    "account_email": "moin@example.com",
+                    "prompt": "Coffee cup",
+                    "model": "flow-nano-banana-2-1",
+                    "media_type": "image",
+                    "project_id": "",
+                },
+            ])
+            temp_store.update("job-pre", status="submitting", submission_state="submitting")
+            temp_store.update("job-sending", status="submitting", submission_state="sending")
+            temp_store.update("job-no-other", status="submitting", submission_state="submitting")
+
+            exc = RuntimeError(
+                "Không tìm thấy nút tạo dự án Flow mới sau khi chờ Flow tải tối đa 45 giây"
+            )
+            with patch.object(server, "flow_batch_store", temp_store), \
+                 patch.object(
+                     server,
+                     "_select_flow_assignments",
+                     return_value=[("andomoney", "ando@example.com")],
+                 ) as select_mock, \
+                 patch.object(server, "_schedule_flow_profile") as schedule_mock:
+                retried = await server._handle_flow_pre_submit_error("moinhauhue", "job-pre", exc)
+                self.assertTrue(retried)
+                select_mock.assert_called_once_with(
+                    1, exclude_profile_names={"moinhauhue"}, media_type="image"
+                )
+                schedule_mock.assert_called_once_with("andomoney")
+                updated = temp_store.get("job-pre")
+                self.assertEqual(updated["status"], "queued")
+                self.assertEqual(updated["account"], "andomoney")
+                self.assertEqual(updated["profile_retry_count"], 1)
+
+                # Once submission_state is 'sending', never switch profiles.
+                select_mock.reset_mock()
+                schedule_mock.reset_mock()
+                retried_sending = await server._handle_flow_pre_submit_error(
+                    "moinhauhue", "job-sending", exc
+                )
+                self.assertFalse(retried_sending)
+                select_mock.assert_not_called()
+                schedule_mock.assert_not_called()
+                self.assertEqual(temp_store.get("job-sending")["status"], "failed")
+
+            # When no other profile is eligible, mark failed.
+            with patch.object(server, "flow_batch_store", temp_store), \
+                 patch.object(
+                     server,
+                     "_select_flow_assignments",
+                     side_effect=HTTPException(409, "No other Flow profile"),
+                 ), \
+                 patch.object(server, "_schedule_flow_profile") as schedule_mock:
+                retried_none = await server._handle_flow_pre_submit_error(
+                    "moinhauhue", "job-no-other", exc
+                )
+                self.assertFalse(retried_none)
+                schedule_mock.assert_not_called()
+                failed = temp_store.get("job-no-other")
+                self.assertEqual(failed["status"], "failed")
+                self.assertIn("Không tìm thấy nút tạo dự án Flow mới", failed["error"])
+
+    async def test_flow_video_credit_exhaustion_disables_only_video_and_keeps_image_eligible(self):
+        from browser_pool import BrowserPool
+
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_pool = BrowserPool(str(Path(tmp) / "accounts"), db_path=str(Path(tmp) / "pool.db"))
+            self.addCleanup(temp_pool._conn.close)
+            temp_pool.create_manual_profile("acc-1", flow_enabled=True)
+            temp_pool.set_email("acc-1", "acc1@example.com")
+            temp_pool.set_flow_login_status("acc-1", True)
+            temp_pool.create_manual_profile("acc-2", flow_enabled=True)
+            temp_pool.set_email("acc-2", "acc2@example.com")
+            temp_pool.set_flow_login_status("acc-2", True)
+
+            temp_store = FlowBatchStore(Path(tmp) / "tasks.db")
+            temp_store.create_many([
+                {
+                    "id": "vid-exhausted",
+                    "batch_id": "b1",
+                    "account": "acc-1",
+                    "account_email": "acc-1",
+                    "prompt": "Animate boat",
+                    "model": "flow-omni-1.2-flash",
+                    "media_type": "video",
+                    "project_id": "proj-v",
+                },
+                {
+                    "id": "img-queued",
+                    "batch_id": "b1",
+                    "account": "acc-1",
+                    "account_email": "acc-1",
+                    "prompt": "Draw cup",
+                    "model": "flow-nano-banana-3",
+                    "media_type": "image",
+                    "project_id": "",
+                },
+            ])
+            temp_store.update("vid-exhausted", status="submitting", submission_state="submitting")
+
+            with patch.object(server, "pool", temp_pool), \
+                 patch.object(server, "flow_batch_store", temp_store), \
+                 patch.object(server, "_schedule_flow_profile") as schedule_mock:
+                await server._handle_flow_credit_exhaustion("acc-1", "vid-exhausted")
+
+                acc1 = temp_pool.get_account("acc-1")
+                self.assertTrue(acc1["flow_enabled"])
+                self.assertFalse(acc1["flow_video_enabled"])
+                self.assertEqual(temp_store.get("vid-exhausted")["account"], "acc-2")
+                self.assertEqual(temp_store.get("img-queued")["account"], "acc-1")
+                self.assertEqual(temp_store.get("img-queued")["status"], "queued")
+                schedule_mock.assert_called_once_with("acc-2")
+
+                # Video assignment skips acc-1, image assignment still accepts acc-1.
+                self.assertEqual(
+                    server._select_flow_assignments(1, media_type="video")[0][0],
+                    "acc-2",
+                )
+                self.assertEqual(
+                    server._select_flow_assignments(1, "acc1@example.com", media_type="image")[0][0],
+                    "acc-1",
+                )
+                with self.assertRaises(server.HTTPException) as exc:
+                    server._select_flow_assignments(1, "acc1@example.com", media_type="video")
+                self.assertEqual(exc.exception.status_code, 409)
+
+                # Independent Flow image toggle blocks image without blocking video on acc-2.
+                temp_pool.set_flow_image_enabled("acc-2", False, "manual")
+                self.assertEqual(
+                    server._select_flow_assignments(1, "acc2@example.com", media_type="video")[0][0],
+                    "acc-2",
+                )
+                with self.assertRaises(server.HTTPException) as img_exc:
+                    server._select_flow_assignments(1, "acc2@example.com", media_type="image")
+                self.assertEqual(img_exc.exception.status_code, 409)
+
+    async def test_generation_failure_retry_not_blocked_by_pre_submit_switches(self):
+        from fastapi import HTTPException
+
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_store = FlowBatchStore(Path(tmp) / "tasks.db")
+            temp_store.create_many([
+                {
+                    "id": "img-gen-retry",
+                    "batch_id": "b1",
+                    "account": "acc-1",
+                    "account_email": "acc1@example.com",
+                    "prompt": "Sunset",
+                    "model": "flow-nano-banana-2-lite",
+                    "media_type": "image",
+                    "project_id": "",
+                },
+                {
+                    "id": "img-gen-no-other",
+                    "batch_id": "b1",
+                    "account": "acc-1",
+                    "account_email": "acc1@example.com",
+                    "prompt": "Sunrise",
+                    "model": "flow-nano-banana-2-lite",
+                    "media_type": "image",
+                    "project_id": "",
+                },
+            ])
+            temp_store.update("img-gen-retry", status="submitting", submission_state="submitting")
+            self.assertTrue(temp_store.retry_after_pre_submit_error(
+                "img-gen-retry", "acc-1", "acc-2", "acc2@example.com", "model missing"
+            ))
+            temp_store.update("img-gen-retry", status="submitting", submission_state="submitting")
+            self.assertTrue(temp_store.retry_after_pre_submit_error(
+                "img-gen-retry", "acc-2", "acc-3", "acc3@example.com", "model missing"
+            ))
+            temp_store.update("img-gen-retry", status="processing", submission_state="polling")
+            self.assertEqual(temp_store.get("img-gen-retry")["profile_retry_count"], 2)
+            self.assertEqual(temp_store.get("img-gen-retry")["generation_retry_count"], 0)
+
+            # Even after 2 pre-submit switches, a post-submit failure can still retry once on an untried profile.
+            with patch.object(server, "flow_batch_store", temp_store), \
+                 patch.object(
+                     server,
+                     "_select_flow_assignments",
+                     return_value=[("acc-4", "acc4@example.com")],
+                 ) as select_mock, \
+                 patch.object(server, "_schedule_flow_profile") as schedule_mock:
+                retried = await server._handle_flow_generation_failure(
+                    "acc-3",
+                    "img-gen-retry",
+                    "Something went wrong. Please try again.",
+                    failure_code="FLOW_GENERATION_REFUSED",
+                    media_type="image",
+                )
+                self.assertTrue(retried)
+                select_mock.assert_called_once_with(
+                    1, exclude_profile_names={"acc-1", "acc-2", "acc-3"}, media_type="image"
+                )
+                schedule_mock.assert_called_once_with("acc-4")
+                updated = temp_store.get("img-gen-retry")
+                self.assertEqual(updated["status"], "queued")
+                self.assertEqual(updated["account"], "acc-4")
+                self.assertEqual(updated["generation_retry_count"], 1)
+                self.assertEqual(updated["profile_retry_count"], 3)
+
+            # When pre-submit switches exhausted all other profiles, fail accurately without claiming two generation attempts.
+            temp_store.update("img-gen-no-other", status="submitting", submission_state="submitting")
+            self.assertTrue(temp_store.retry_after_pre_submit_error(
+                "img-gen-no-other", "acc-1", "acc-2", "acc2@example.com", "model missing"
+            ))
+            temp_store.update("img-gen-no-other", status="processing", submission_state="polling")
+            with patch.object(server, "flow_batch_store", temp_store), \
+                 patch.object(
+                     server,
+                     "_select_flow_assignments",
+                     side_effect=HTTPException(409, "Không còn profile Flow khả dụng"),
+                 ), \
+                 patch.object(server, "_schedule_flow_profile") as schedule_mock:
+                retried_none = await server._handle_flow_generation_failure(
+                    "acc-2",
+                    "img-gen-no-other",
+                    "Something went wrong. Please try again.",
+                    failure_code="FLOW_GENERATION_REFUSED",
+                    media_type="image",
+                )
+                self.assertFalse(retried_none)
+                schedule_mock.assert_not_called()
+                failed = temp_store.get("img-gen-no-other")
+                self.assertEqual(failed["status"], "failed")
+                self.assertNotIn("sau hai lần thử trên hai profile", failed["error"])
+                self.assertIn("Không thể thử lại trên profile Flow khác", failed["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

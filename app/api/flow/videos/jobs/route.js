@@ -37,6 +37,8 @@ export async function GET(request) {
     const dateTo = String(requestUrl.searchParams.get("date_to") || "").trim();
     if (/^\d{4}-\d{2}-\d{2}$/.test(dateFrom)) gatewayParams.set("date_from", dateFrom);
     if (/^\d{4}-\d{2}-\d{2}$/.test(dateTo)) gatewayParams.set("date_to", dateTo);
+    const search = String(requestUrl.searchParams.get("search") || "").trim().slice(0, 200);
+    if (search) gatewayParams.set("search", search);
     if (includeOwners) gatewayParams.set("include_owners", "true");
     if (compact) gatewayParams.set("compact", "true");
     const gatewayPath = `/api/admin/flow/videos/jobs?${gatewayParams.toString()}`;
@@ -47,7 +49,7 @@ export async function GET(request) {
           ...taskOwnerHeaders(ownerId, request),
           ...gatewayAdminHeaders(request),
         },
-        signal: AbortSignal.timeout(10000),
+        signal: AbortSignal.timeout(15000),
       }),
       access.isAdmin ? getAdminOwnerLabels(request) : Promise.resolve(new Map()),
     ]);

@@ -43,6 +43,8 @@ class SketchFallbackTests(unittest.TestCase):
 
         async def run_test():
             with patch.object(
+                sketch_fallback.config, "MAIVIDEO_LOCAL_URL", "http://127.0.0.1:3005"
+            ), patch.object(
                 sketch_fallback.config, "MAIVIDEO_PUBLIC_URL", "https://maivideo.top"
             ), patch("sketch_fallback._read_json", side_effect=fake_read_json):
                 return await sketch_fallback._create_one(
@@ -58,8 +60,8 @@ class SketchFallbackTests(unittest.TestCase):
         self.assertEqual(
             requested,
             [
-                ("POST", "https://maivideo.top/api/v1/image-generation"),
-                ("GET", "https://maivideo.top/api/v1/image-generation/image-job-1"),
+                ("POST", "http://127.0.0.1:3005/api/v1/image-generation"),
+                ("GET", "http://127.0.0.1:3005/api/v1/image-generation/image-job-1"),
             ],
         )
 

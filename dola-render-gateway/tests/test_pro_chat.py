@@ -69,9 +69,9 @@ class ProPromptTests(unittest.TestCase):
         self.assertTrue(prompt.startswith('Tạo video: '))
         self.assertTrue(prompt.endswith(PRO_VIDEO_INSTRUCTION))
 
-    def test_default_prompt_limit_is_12000_characters(self):
-        prompt = pro_video_prompt('a' * 12000)
-        self.assertEqual(len(prompt), 12000)
+    def test_default_prompt_limit_is_20000_characters(self):
+        prompt = pro_video_prompt('a' * 20000)
+        self.assertEqual(len(prompt), 20000)
 
     def test_retry_through_legacy_normalizer_does_not_duplicate(self):
         from prompt_format import video_prompt

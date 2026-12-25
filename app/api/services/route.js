@@ -22,7 +22,7 @@ async function checkService(service) {
   try {
     const response = await fetch(endpoint, {
       cache: "no-store",
-      signal: AbortSignal.timeout(3500),
+      signal: AbortSignal.timeout(service.id === "gateway" ? 8000 : 3500),
       headers: { Accept: "application/json" }
     });
     const body = await response.text();

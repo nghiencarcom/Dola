@@ -302,12 +302,113 @@ MUSE_WORKER_CRASH_RETRY_BASE_SEC = 5
 MUSE_WORKER_CRASH_RETRY_MAX_SEC = 60
 MUSE_WORKER_CRASH_MAX_ATTEMPTS = 3
 MUSE_REFERENCE_UPLOAD_PROFILE_RETRY_LIMIT = 2
+MUSE_PRE_SUBMIT_PROFILE_RETRY_LIMIT = 5
 MUSE_PROFILE_LOCKS: dict[str, asyncio.Lock] = {}
 # Keep profile load snapshots and queue inserts atomic across Muse and Flow.
 MEDIA_PROFILE_SELECTION_LOCK = asyncio.Lock()
 MUSE_BATCH_SELECTION_LOCK = MEDIA_PROFILE_SELECTION_LOCK
 MUSE_GENERATION_SEMAPHORE = asyncio.Semaphore(config.MUSE_MAX_CONCURRENCY)
+FLOW_GENERATION_SEMAPHORE = asyncio.Semaphore(config.FLOW_MAX_CONCURRENCY)
 MUSE_LOGIN_SEMAPHORE = asyncio.Semaphore(config.LOGIN_CONCURRENCY)
+PLAYWRIGHT_DRIVER_POOL_SIZE = max(
+    1, min(16, int(os.getenv("DOLA_PLAYWRIGHT_DRIVER_POOL_SIZE", "4")))
+)
+
+
+def _is_playwright_driver_broken_error(exc: BaseException | None) -> bool:
+    if exc is None:
+        return False
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return any(
+        marker in text
+        for marker in (
+            "connection closed",
+            "brokenpipe",
+            "broken pipe",
+            "epipe",
+            "targetclosed",
+            "driver has exited",
+            "event loop is closed",
+        )
+    )
+
+
+class _SharedPlaywrightDriverPool:
+    """Share a bounded pool of Patchright driver processes across Chromium contexts."""
+
+    def __init__(self, size: int = 4):
+        self.size = max(1, int(size or 1))
+        self._slots: list[dict[str, object]] = [
+            {"index": idx, "lock": None, "lock_loop": None, "manager": None, "leases": 0, "dirty": False}
+            for idx in range(self.size)
+        ]
+
+    def _slot_lock(self, slot: dict[str, object]) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if slot["lock"] is None or slot["lock_loop"] is not loop:
+            slot["lock"] = asyncio.Lock()
+            slot["lock_loop"] = loop
+        return slot["lock"]
+
+    def _pick_slot(self) -> dict[str, object]:
+        healthy = [slot for slot in self._slots if not slot["dirty"]]
+        candidates = healthy or self._slots
+        return min(candidates, key=lambda slot: (slot["leases"], slot["index"]))
+
+    async def acquire(self) -> tuple[int, object]:
+        slot = self._pick_slot()
+        slot["leases"] += 1
+        lock = self._slot_lock(slot)
+        try:
+            async with lock:
+                if slot["manager"] is None:
+                    slot["manager"] = await async_playwright().start()
+                    slot["dirty"] = False
+                return slot["index"], slot["manager"]
+        except BaseException:
+            slot["leases"] = max(0, slot["leases"] - 1)
+            raise
+
+    async def release(self, slot_index: int | None, *, broken: bool = False) -> None:
+        if slot_index is None or not (0 <= int(slot_index) < self.size):
+            return
+        slot = self._slots[int(slot_index)]
+        slot["leases"] = max(0, slot["leases"] - 1)
+        if broken:
+            slot["dirty"] = True
+        if slot["dirty"] and slot["leases"] == 0:
+            lock = self._slot_lock(slot)
+            async with lock:
+                if slot["leases"] == 0 and slot["manager"] is not None:
+                    mgr = slot["manager"]
+                    slot["manager"] = None
+                    slot["dirty"] = False
+                    try:
+                        await mgr.stop()
+                    except Exception:
+                        pass
+
+    async def stop_all(self) -> None:
+        for slot in self._slots:
+            if slot["manager"] is None and slot["leases"] == 0 and not slot["dirty"]:
+                continue
+            lock = self._slot_lock(slot)
+            async with lock:
+                mgr = slot["manager"]
+                slot["manager"] = None
+                slot["leases"] = 0
+                slot["dirty"] = False
+            if mgr is not None:
+                try:
+                    await mgr.stop()
+                except Exception:
+                    pass
+
+
+_PLAYWRIGHT_DRIVER_POOL = _SharedPlaywrightDriverPool(PLAYWRIGHT_DRIVER_POOL_SIZE)
+_HEALTH_READY_CACHE: dict[str, object] = {"at": 0.0, "counts": None}
+_HEALTH_READY_CACHE_TTL_SEC = 2.0
+_HEALTH_READY_STALE_MAX_SEC = 15.0
 FLOW_MAX_ACTIVE_PER_PROFILE = 5
 FLOW_PROFILE_START_TIMEOUT_MS = 60_000
 FLOW_HOME_READY_TIMEOUT_MS = 45_000
@@ -573,6 +674,7 @@ RISK_RECOVERY_TASK: asyncio.Task | None = None
 # lifetime expires, so opening a profile normally only consumes the cached
 # fresh endpoint and does not need to call changeProxy synchronously.
 PROXY_ROTATION_TASK: asyncio.Task | None = None
+IMAGE_RETENTION_TASK: asyncio.Task | None = None
 STARTUP_RECOVERY_TASK: asyncio.Task | None = None
 
 
@@ -649,6 +751,119 @@ async def _proxy_rotation_loop():
                 flush=True,
             )
         await asyncio.sleep(config.PROXYFB_ROTATION_CHECK_INTERVAL_SEC)
+
+
+def _cleanup_expired_image_files(muse_rows: list[dict], flow_rows: list[dict]) -> tuple[int, int]:
+    """Remove saved result files and reference caches for expired image rows."""
+    files_deleted = 0
+    file_errors = 0
+    for row in muse_rows:
+        task_id = str(row.get("id") or "")
+        path = _local_muse_result_path(row)
+        if path is not None and path.exists() and path.is_file():
+            try:
+                path.unlink()
+                files_deleted += 1
+            except OSError:
+                file_errors += 1
+        _clear_task_reference_cache(task_id)
+    for row in flow_rows:
+        task_id = str(row.get("id") or "")
+        path = _local_flow_image_path(row)
+        if path is not None and path.exists() and path.is_file():
+            try:
+                path.unlink()
+                files_deleted += 1
+            except OSError:
+                file_errors += 1
+        _clear_task_reference_cache(task_id)
+    return files_deleted, file_errors
+
+
+async def _prune_expired_image_history(
+    *,
+    retention_days: int | None = None,
+    now: float | None = None,
+    batch_size: int | None = None,
+) -> dict:
+    """Delete terminal Muse and Flow image rows older than ``retention_days``."""
+    days = config.IMAGE_RETENTION_DAYS if retention_days is None else int(retention_days)
+    if days <= 0:
+        return {
+            "disabled": True,
+            "retention_days": 0,
+            "muse_deleted": 0,
+            "flow_deleted": 0,
+            "files_deleted": 0,
+            "file_errors": 0,
+        }
+    cutoff = (time.time() if now is None else float(now)) - (days * 86400)
+    chunk_limit = max(1, int(config.IMAGE_RETENTION_BATCH_SIZE if batch_size is None else batch_size))
+    muse_deleted = 0
+    flow_deleted = 0
+    files_deleted = 0
+    file_errors = 0
+    while True:
+        muse_rows = await _run_slow_io(muse_batch_store.delete_expired_images, cutoff, chunk_limit)
+        if not muse_rows:
+            break
+        muse_deleted += len(muse_rows)
+        deleted_count, error_count = await _run_slow_io(_cleanup_expired_image_files, muse_rows, [])
+        files_deleted += deleted_count
+        file_errors += error_count
+        if len(muse_rows) < chunk_limit:
+            break
+    while True:
+        flow_rows = await _run_slow_io(flow_batch_store.delete_expired_images, cutoff, chunk_limit)
+        if not flow_rows:
+            break
+        flow_deleted += len(flow_rows)
+        deleted_count, error_count = await _run_slow_io(_cleanup_expired_image_files, [], flow_rows)
+        files_deleted += deleted_count
+        file_errors += error_count
+        if len(flow_rows) < chunk_limit:
+            break
+    return {
+        "disabled": False,
+        "retention_days": days,
+        "cutoff": cutoff,
+        "muse_deleted": muse_deleted,
+        "flow_deleted": flow_deleted,
+        "files_deleted": files_deleted,
+        "file_errors": file_errors,
+    }
+
+
+async def _image_retention_loop():
+    """Periodically prune terminal Muse and Flow image history older than N days."""
+    if config.IMAGE_RETENTION_DAYS <= 0:
+        return
+    await asyncio.sleep(config.STARTUP_RECOVERY_DELAY_SEC)
+    while True:
+        try:
+            result = await _prune_expired_image_history()
+            if (
+                result.get("muse_deleted")
+                or result.get("flow_deleted")
+                or result.get("files_deleted")
+                or result.get("file_errors")
+            ):
+                print(
+                    f"[image-retention] days={result['retention_days']} "
+                    f"muse_deleted={result['muse_deleted']} "
+                    f"flow_deleted={result['flow_deleted']} "
+                    f"files_deleted={result['files_deleted']} "
+                    f"file_errors={result['file_errors']}",
+                    flush=True,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(
+                f"[image-retention] dọn dẹp ảnh quá hạn thất bại: {str(exc)[:240]}",
+                flush=True,
+            )
+        await asyncio.sleep(config.IMAGE_RETENTION_CHECK_INTERVAL_SEC)
 
 
 def _profile_sync_job_is_current(name: str, sync_id: str) -> bool:
@@ -884,12 +1099,17 @@ async def _cleanup_open_profile(name: str, session: dict):
         except Exception:
             pass
 
-    manager = session.get("playwright")
-    if manager is not None:
-        try:
-            await manager.stop()
-        except Exception:
-            pass
+    pool_slot = session.get("playwright_pool_slot")
+    if pool_slot is not None:
+        session["playwright_pool_slot"] = None
+        await _PLAYWRIGHT_DRIVER_POOL.release(pool_slot)
+    else:
+        manager = session.get("playwright")
+        if manager is not None:
+            try:
+                await manager.stop()
+            except Exception:
+                pass
 
     lock = session.get("lock")
     if session.get("lock_acquired"):
@@ -1113,7 +1333,7 @@ async def _close_open_profile(name: str, verify_on_close: bool = True) -> tuple[
 @app.on_event("shutdown")
 async def _close_all_open_profiles():
     """Does not leave native Chromium processes behind on Gateway shutdown."""
-    global RISK_RECOVERY_TASK, PROXY_ROTATION_TASK, STARTUP_RECOVERY_TASK
+    global RISK_RECOVERY_TASK, PROXY_ROTATION_TASK, IMAGE_RETENTION_TASK, STARTUP_RECOVERY_TASK
     global GATEWAY_DRAIN_MONITOR_TASK, GATEWAY_DRAINING
     # Stop accepting work before cancelling workers. Active Dola tasks keep
     # their durable queued/submitting/processing state in SQLite; startup
@@ -1184,8 +1404,16 @@ async def _close_all_open_profiles():
         except asyncio.CancelledError:
             pass
         PROXY_ROTATION_TASK = None
+    if IMAGE_RETENTION_TASK is not None:
+        IMAGE_RETENTION_TASK.cancel()
+        try:
+            await IMAGE_RETENTION_TASK
+        except asyncio.CancelledError:
+            pass
+        IMAGE_RETENTION_TASK = None
     for name in list(OPEN_PROFILE_SESSIONS):
         await _close_open_profile(name, verify_on_close=False)
+    await _PLAYWRIGHT_DRIVER_POOL.stop_all()
 
 
 def _generated_profile_name(email: str) -> str:
@@ -4984,7 +5212,7 @@ async def _start_recovered_tasks(recovery_items: list[tuple[str, dict]]):
 @app.on_event("startup")
 async def resume_incomplete_tasks():
     """Recover accepted sessions and pending tasks after startup readiness."""
-    global RISK_RECOVERY_TASK, PROXY_ROTATION_TASK, STARTUP_RECOVERY_TASK
+    global RISK_RECOVERY_TASK, PROXY_ROTATION_TASK, IMAGE_RETENTION_TASK, STARTUP_RECOVERY_TASK
     global GATEWAY_DRAIN_LOOP
     GATEWAY_DRAIN_LOOP = asyncio.get_running_loop()
     recovered_failed_ids = set()
@@ -5068,6 +5296,8 @@ async def resume_incomplete_tasks():
             _schedule_flow_profile(account_name)
     if PROXY_ROTATION_TASK is None or PROXY_ROTATION_TASK.done():
         PROXY_ROTATION_TASK = asyncio.create_task(_proxy_rotation_loop())
+    if config.IMAGE_RETENTION_DAYS > 0 and (IMAGE_RETENTION_TASK is None or IMAGE_RETENTION_TASK.done()):
+        IMAGE_RETENTION_TASK = asyncio.create_task(_image_retention_loop())
     if GATEWAY_DRAINING:
         _ensure_gateway_drain_monitor()
 
@@ -5623,13 +5853,27 @@ async def health_ready():
         counts["account_count"] = len(pool.list_account_names())
         return counts
 
-    try:
-        pending_counts = await asyncio.wait_for(
-            _run_fast(ready_snapshot),
-            timeout=1.5,
-        )
-    except asyncio.TimeoutError as exc:
-        raise HTTPException(503, "task store đang bận") from exc
+    now = time.monotonic()
+    cached_counts = _HEALTH_READY_CACHE.get("counts")
+    cached_at = float(_HEALTH_READY_CACHE.get("at") or 0.0)
+    if cached_counts is not None and (now - cached_at) < _HEALTH_READY_CACHE_TTL_SEC:
+        pending_counts = dict(cached_counts)
+    else:
+        try:
+            pending_counts = await asyncio.wait_for(
+                _run_fast(ready_snapshot),
+                timeout=4.0,
+            )
+            _HEALTH_READY_CACHE["counts"] = dict(pending_counts)
+            _HEALTH_READY_CACHE["at"] = time.monotonic()
+        except asyncio.TimeoutError as exc:
+            if (
+                cached_counts is not None
+                and (time.monotonic() - cached_at) < _HEALTH_READY_STALE_MAX_SEC
+            ):
+                pending_counts = dict(cached_counts)
+            else:
+                raise HTTPException(503, "task store đang bận") from exc
     return {
         "ok": True,
         "render_backend": config.RENDER_BACKEND,
@@ -5683,6 +5927,8 @@ class AccountPatch(BaseModel):
     scheduling: bool | None = None
     muse_enabled: bool | None = None
     flow_enabled: bool | None = None
+    flow_image_enabled: bool | None = None
+    flow_video_enabled: bool | None = None
     muse_video_enabled: bool | None = None
     note: str | None = None
     email: str | None = None
@@ -6705,6 +6951,32 @@ async def admin_account_patch(name: str, body: AccountPatch,
         else:
             async with FLOW_BATCH_SELECTION_LOCK:
                 await _run_fast(pool.set_flow_enabled, name, True)
+    if body.flow_image_enabled is not None or body.flow_video_enabled is not None:
+        async with FLOW_BATCH_SELECTION_LOCK:
+            if body.flow_image_enabled is not None:
+                await _run_fast(
+                    pool.set_flow_image_enabled,
+                    name,
+                    body.flow_image_enabled,
+                    "" if body.flow_image_enabled else "Tắt tạo ảnh Flow theo cấu hình quản trị.",
+                )
+            if body.flow_video_enabled is not None:
+                await _run_fast(
+                    pool.set_flow_video_enabled,
+                    name,
+                    body.flow_video_enabled,
+                    "" if body.flow_video_enabled else "Tắt tạo video Flow theo cấu hình quản trị.",
+                )
+            if body.flow_image_enabled is False or body.flow_video_enabled is False:
+                await _run_fast(_reject_queued_flow_jobs_for_ineligible_profile, name)
+
+    if body.muse_enabled is True:
+        current_account = await _run_fast(pool.get_account, name)
+        if current_account and current_account.get("muse_login_ok") is False:
+            raise HTTPException(
+                409,
+                "Profile chưa đăng nhập Muse; hãy đăng nhập Muse trước khi bật điều phối.",
+            )
 
     def apply_remaining_patches():
         if body.scheduling is not None:
@@ -6891,6 +7163,8 @@ _FLOW_RATE_LIMITED_PATTERNS = tuple(re.compile(pattern, re.I) for pattern in (
     r"\bgiới\s+hạn\s+(?:tốc\s+độ|yêu\s+cầu|lượt\s+tạo)\b",
     r"\btạm\s+thời\s+không\s+khả\s+dụng\b",
     r"\bvui\s+lòng\s+thử\s+lại\s+sau\b",
+    r"\b(?:đang\s+quá\s+tải|hệ\s+thống\s+đang\s+bận|nhu\s+cầu\s+cao)\b",
+    r"\bvui\s+lòng\s+thử\s+lại\s+(?:trong\s+giây\s+lát|sau\s+ít\s+phút)\b",
 ))
 
 _FLOW_VIDEO_GENERATION_FAILURE_PATTERNS = tuple(re.compile(pattern, re.I) for pattern in (
@@ -6908,6 +7182,9 @@ _FLOW_VIDEO_GENERATION_FAILURE_PATTERNS = tuple(re.compile(pattern, re.I) for pa
     r"\b(?:video|tạo video|ảnh|tạo ảnh).{0,60}(?:không thành công|thất bại)\b",
     r"\b(?:not successful|unsuccessful)\b",
     r"\bsomething\s+went\s+wrong\b",
+    r"\b(?:đã\s+)?(?:xảy\s+ra\s+lỗi|có\s+lỗi\s+xảy\s+ra|xảy\s+ra\s+sự\s+cố)\b",
+    r"\bkhông\s+thể\s+(?:tạo|hoàn\s+tất|xử\s+lý)\s+(?:được\s+)?(?:ảnh|hình\s+ảnh|video|yêu\s+cầu|nội\s+dung)\b",
+    r"\blỗi\s+(?:tạo|khi\s+tạo)\s+(?:ảnh|hình\s+ảnh|video)\b",
     r"\btry\s+a\s+different\s+(?:prompt|image|photo|description|idea)\b",
     r"\bthử\s+(?:một\s+)?(?:câu\s+lệnh|prompt|ảnh|mô\s+tả)\s+khác\b",
 ))
@@ -7296,7 +7573,11 @@ def _flow_job_billing_response(row: dict) -> dict:
     }
 
 
-def _resolve_enabled_flow_profile(account_email: str) -> tuple[str, dict, str]:
+def _resolve_enabled_flow_profile(
+    account_email: str,
+    *,
+    media_type: str = "image",
+) -> tuple[str, dict, str]:
     email = str(account_email or "").strip()
     if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
         raise HTTPException(422, "Email profile Google không hợp lệ")
@@ -7320,6 +7601,16 @@ def _resolve_enabled_flow_profile(account_email: str) -> tuple[str, dict, str]:
             409,
             f"Profile {email} chưa xác minh đăng nhập Google Flow. Mở profile, đăng nhập Flow rồi đóng profile để Gateway kiểm tra session.",
         )
+    if media_type == "image" and selected.get("flow_image_enabled") is False:
+        reason = str(selected.get("flow_image_disabled_reason") or "").strip()
+        if reason:
+            raise HTTPException(409, f"Tạo ảnh Flow của profile {email} đã tắt: {reason}")
+        raise HTTPException(409, f"Profile {email} đang tắt tạo ảnh Flow.")
+    if media_type == "video" and selected.get("flow_video_enabled") is False:
+        reason = str(selected.get("flow_video_disabled_reason") or "").strip()
+        if reason:
+            raise HTTPException(409, f"Tạo video Flow của profile {email} đã tắt: {reason}")
+        raise HTTPException(409, f"Profile {email} đang tắt tạo video Flow (hết credit video).")
     return (
         str(selected.get("name") or ""),
         selected,
@@ -7327,7 +7618,11 @@ def _resolve_enabled_flow_profile(account_email: str) -> tuple[str, dict, str]:
     )
 
 
-def _flow_profile_eligibility_error(account: dict | None) -> tuple[str, str] | None:
+def _flow_profile_eligibility_error(
+    account: dict | None,
+    *,
+    media_type: str = "image",
+) -> tuple[str, str] | None:
     """Return the reason a profile cannot accept a new Flow job."""
     if not account:
         return (
@@ -7344,6 +7639,16 @@ def _flow_profile_eligibility_error(account: dict | None) -> tuple[str, str] | N
             "FLOW_LOGIN_UNVERIFIED",
             "Prompt chưa được gửi vì đăng nhập Google Flow của profile chưa được xác minh.",
         )
+    if media_type == "image" and account.get("flow_image_enabled") is False:
+        return (
+            "FLOW_IMAGE_DISABLED",
+            "Prompt chưa được gửi vì tạo ảnh Flow của profile này đang tắt.",
+        )
+    if media_type == "video" and account.get("flow_video_enabled") is False:
+        return (
+            "FLOW_VIDEO_DISABLED",
+            "Prompt chưa được gửi vì tạo video Flow của profile này đang tắt (hết credit video).",
+        )
     return None
 
 
@@ -7357,17 +7662,23 @@ def _reject_queued_flow_jobs_for_ineligible_profile(account_name: str):
         ),
         None,
     )
-    failure = _flow_profile_eligibility_error(account)
-    if failure is None:
+    image_failure = _flow_profile_eligibility_error(account, media_type="image")
+    video_failure = _flow_profile_eligibility_error(account, media_type="video")
+    if image_failure is None and video_failure is None:
         return None
 
-    failure_code, message = failure
     queued = flow_batch_store.queued_for_account(
         name,
         limit=None,
     )
     failed = []
+    last_failure_code = None
     for row in queued:
+        row_media = str(row.get("media_type") or "image")
+        row_failure = video_failure if row_media == "video" else image_failure
+        if row_failure is None:
+            continue
+        failure_code, message = row_failure
         task_id = str(row.get("id") or "").strip()
         if task_id and flow_batch_store.fail_queued(
             task_id,
@@ -7376,13 +7687,14 @@ def _reject_queued_flow_jobs_for_ineligible_profile(account_name: str):
             failure_code,
         ):
             failed.append(task_id)
+            last_failure_code = failure_code
     if failed:
         print(
             f"[flow] rejected {len(failed)} unsent job(s) for ineligible profile={name} "
-            f"failure={failure_code}",
+            f"failure={last_failure_code}",
             flush=True,
         )
-    return failure
+    return image_failure
 
 
 def _select_flow_assignments(
@@ -7390,6 +7702,7 @@ def _select_flow_assignments(
     account_email: str | None = None,
     *,
     exclude_profile_names: set[str] | None = None,
+    media_type: str = "image",
 ) -> list[tuple[str, str]]:
     projected: dict[str, int] = {}
     accounts = pool.list_accounts()
@@ -7404,7 +7717,10 @@ def _select_flow_assignments(
     pinned_name = None
     pinned_email = None
     if account_email:
-        pinned_name, _profile, pinned_email = _resolve_enabled_flow_profile(account_email)
+        pinned_name, _profile, pinned_email = _resolve_enabled_flow_profile(
+            account_email,
+            media_type=media_type,
+        )
 
     assignments = []
     for _ in range(count):
@@ -7414,7 +7730,7 @@ def _select_flow_assignments(
             if (
                 not name
                 or name in excluded
-                or _flow_profile_eligibility_error(account) is not None
+                or _flow_profile_eligibility_error(account, media_type=media_type) is not None
             ):
                 continue
             if pinned_name and name != pinned_name:
@@ -7463,10 +7779,30 @@ def _select_flow_assignments(
                 )
             has_unexcluded_ready = any(
                 str(item.get("name") or "").strip() not in excluded
-                and _flow_profile_eligibility_error(item) is None
+                and _flow_profile_eligibility_error(item, media_type=media_type) is None
                 for item in accounts
             )
             if not has_unexcluded_ready:
+                if media_type == "image" and any(
+                    item.get("flow_enabled") is True
+                    and item.get("flow_login_ok") is True
+                    and item.get("flow_image_enabled") is False
+                    for item in accounts
+                ):
+                    raise HTTPException(
+                        409,
+                        "Không còn profile Flow khả dụng cho tạo ảnh (các profile đang tắt tạo ảnh Flow).",
+                    )
+                if media_type == "video" and any(
+                    item.get("flow_enabled") is True
+                    and item.get("flow_login_ok") is True
+                    and item.get("flow_video_enabled") is False
+                    for item in accounts
+                ):
+                    raise HTTPException(
+                        409,
+                        "Không còn profile Flow khả dụng cho tạo video (các profile đã hết credit video hoặc tắt video Flow).",
+                    )
                 raise HTTPException(
                     409,
                     "Không còn profile Flow khả dụng khác để chuyển job.",
@@ -9473,77 +9809,159 @@ async def _flow_save_video(page, context, source_url: str, task_id: str) -> str:
         return ""
 
 
+async def _flow_fetch_image_bytes_in_page(page, source_url: str) -> tuple[bytes, str, str]:
+    """Fetch image bytes inside the Flow page context (for blob URLs or credentialed fallback)."""
+    try:
+        blob_data = await asyncio.wait_for(page.evaluate(
+            """async (url) => {
+                try {
+                    const response = await fetch(url, { credentials: "include" });
+                    if (!response.ok) return { error: `http_${response.status}` };
+                    const blob = await response.blob();
+                    if (!blob.size) return { error: "empty_blob" };
+                    if (blob.size > 100 * 1024 * 1024) return { error: "blob_too_large" };
+                    return await new Promise((resolve, reject) => {
+                        const reader = new FileReader();
+                        reader.onload = () => resolve({
+                            data: String(reader.result || "").split(",").pop(),
+                            type: blob.type || ""
+                        });
+                        reader.onerror = () => reject(new Error("file_reader_error"));
+                        reader.readAsDataURL(blob);
+                    });
+                } catch (err) {
+                    return { error: String(err && err.message || err || "fetch_error") };
+                }
+            }""",
+            source_url,
+        ), timeout=90)
+    except Exception as exc:
+        return b"", "", f"page_fetch_exception:{type(exc).__name__}:{exc}"
+    if not isinstance(blob_data, dict):
+        return b"", "", "page_fetch_invalid_payload"
+    if blob_data.get("error"):
+        return b"", "", f"page_fetch:{blob_data.get('error')}"
+    encoded = str(blob_data.get("data") or "")
+    if not encoded:
+        return b"", "", "page_fetch_empty_data"
+    try:
+        body = base64.b64decode(encoded, validate=True)
+    except Exception as exc:
+        return b"", "", f"page_fetch_base64:{exc}"
+    content_type = str(blob_data.get("type") or "").casefold()
+    return body, content_type, ""
+
+
 async def _flow_save_image(page, context, source_url: str, task_id: str) -> str:
     """Persist a Flow image locally so the result survives signed-URL expiry."""
     source = str(source_url or "").strip()
-    temp_path = None
-    try:
-        content_type = ""
-        if source.startswith("blob:"):
-            blob_data = await asyncio.wait_for(page.evaluate(
-                """async (url) => {
-                    try {
-                        const response = await fetch(url);
-                        const blob = await response.blob();
-                        if (!response.ok || !blob.size || blob.size > 100 * 1024 * 1024) return null;
-                        return await new Promise((resolve, reject) => {
-                            const reader = new FileReader();
-                            reader.onload = () => resolve({
-                                data: String(reader.result || "").split(",").pop(),
-                                type: blob.type || ""
-                            });
-                            reader.onerror = reject;
-                            reader.readAsDataURL(blob);
-                        });
-                    } catch { return null; }
-                }""",
-                source,
-            ), timeout=90)
-            if not isinstance(blob_data, dict) or not blob_data.get("data"):
-                return ""
-            content_type = str(blob_data.get("type") or "").casefold()
-            body = base64.b64decode(str(blob_data["data"]), validate=True)
-        elif source.startswith(("http://", "https://")):
-            response = await context.request.get(source, timeout=90_000)
-            if not response.ok:
-                return ""
-            content_type = str(response.headers.get("content-type") or "").casefold()
-            content_length = int(response.headers.get("content-length") or 0)
-            if content_length > 100 * 1024 * 1024:
-                return ""
-            body = await response.body()
-        else:
-            return ""
-
-        if not body or len(body) > 100 * 1024 * 1024 or (content_type and "image/" not in content_type):
-            return ""
-        task = re.sub(r"[^a-fA-F0-9]", "", str(task_id))
-        if len(task) != 32:
-            return ""
-        output_dir = Path(config.DOWNLOAD_DIR).expanduser()
-        output_dir.mkdir(parents=True, exist_ok=True)
-        output_path = output_dir / f"flow-image-{task}.png"
-        temp_path = output_dir / f".flow-image-{task}.png.tmp"
-        with PILImage.open(BytesIO(body)) as image:
-            width, height = image.size
-            if width < 128 or height < 128 or width * height > 100_000_000:
-                return ""
-            image.load()
-            normalized = image.convert("RGBA" if "A" in image.getbands() else "RGB")
-            normalized.save(temp_path, format="PNG", compress_level=3)
-        if not temp_path.is_file() or temp_path.stat().st_size <= 0:
-            return ""
-        os.replace(temp_path, output_path)
-        temp_path = None
-        return f"{config.PUBLIC_BASE.rstrip('/')}/videos/{output_path.name}"
-    except Exception:
+    if not source.startswith(("blob:", "http://", "https://")):
+        print(
+            f"[flow-image] save failed task={task_id} source={source[:80]} reason=unsupported_scheme",
+            flush=True,
+        )
         return ""
-    finally:
-        if temp_path is not None:
-            try:
-                temp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+    task = re.sub(r"[^a-fA-F0-9]", "", str(task_id))
+    if len(task) != 32:
+        print(
+            f"[flow-image] save failed task={task_id} source={source[:80]} reason=invalid_task_id",
+            flush=True,
+        )
+        return ""
+
+    last_reason = "unknown"
+    for attempt in range(2):
+        temp_path = None
+        try:
+            body = b""
+            content_type = ""
+            if source.startswith("blob:"):
+                body, content_type, fetch_reason = await _flow_fetch_image_bytes_in_page(page, source)
+                if not body:
+                    last_reason = fetch_reason or "blob_empty"
+            else:
+                req_reason = ""
+                try:
+                    response = await context.request.get(source, timeout=90_000)
+                    if not response.ok:
+                        req_reason = f"context_http_{response.status}"
+                    else:
+                        content_type = str(response.headers.get("content-type") or "").casefold()
+                        content_length = int(response.headers.get("content-length") or 0)
+                        if content_length > 100 * 1024 * 1024:
+                            req_reason = "context_too_large"
+                        elif content_type and "image/" not in content_type:
+                            req_reason = f"context_content_type:{content_type}"
+                        else:
+                            body = await response.body()
+                            if not body:
+                                req_reason = "context_empty_body"
+                except Exception as exc:
+                    req_reason = f"context_exception:{type(exc).__name__}:{exc}"
+
+                if not body:
+                    fallback_body, fallback_type, fallback_reason = await _flow_fetch_image_bytes_in_page(
+                        page, source
+                    )
+                    if fallback_body:
+                        body = fallback_body
+                        content_type = fallback_type
+                    else:
+                        last_reason = f"{req_reason}|{fallback_reason}"
+
+            if not body:
+                if attempt == 0:
+                    await asyncio.sleep(0.5)
+                    continue
+                break
+            if len(body) > 100 * 1024 * 1024:
+                last_reason = "body_too_large"
+                break
+            if content_type and "image/" not in content_type:
+                last_reason = f"invalid_content_type:{content_type}"
+                if attempt == 0:
+                    await asyncio.sleep(0.5)
+                    continue
+                break
+
+            output_dir = Path(config.DOWNLOAD_DIR).expanduser()
+            output_dir.mkdir(parents=True, exist_ok=True)
+            output_path = output_dir / f"flow-image-{task}.png"
+            temp_path = output_dir / f".flow-image-{task}.png.tmp"
+            with PILImage.open(BytesIO(body)) as image:
+                width, height = image.size
+                if width < 128 or height < 128 or width * height > 100_000_000:
+                    last_reason = f"invalid_dimensions:{width}x{height}"
+                    break
+                image.load()
+                normalized = image.convert("RGBA" if "A" in image.getbands() else "RGB")
+                normalized.save(temp_path, format="PNG", compress_level=3)
+            if not temp_path.is_file() or temp_path.stat().st_size <= 0:
+                last_reason = "empty_output_file"
+                if attempt == 0:
+                    await asyncio.sleep(0.5)
+                    continue
+                break
+            os.replace(temp_path, output_path)
+            temp_path = None
+            return f"{config.PUBLIC_BASE.rstrip('/')}/videos/{output_path.name}"
+        except Exception as exc:
+            last_reason = f"save_exception:{type(exc).__name__}:{exc}"
+            if attempt == 0:
+                await asyncio.sleep(0.5)
+                continue
+        finally:
+            if temp_path is not None:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    print(
+        f"[flow-image] save failed task={task_id} source={source[:80]} reason={last_reason}",
+        flush=True,
+    )
+    return ""
 
 
 def _flow_video_dimensions(path: Path) -> tuple[int, int]:
@@ -9888,13 +10306,30 @@ async def _flow_activate_direct_command(
     except Exception:
         pass
 
+    await _flow_dismiss_walkthrough(page)
     tb = page.locator(
         "flow-base-prompt-box [role='textbox'], flow-base-prompt-box [contenteditable='true']"
     ).first
     try:
         if not (await tb.count() and await tb.is_visible()):
             return False
-        await tb.click(timeout=5000)
+        try:
+            await tb.click(timeout=10000)
+        except Exception:
+            await _flow_dismiss_walkthrough(page)
+            try:
+                await page.keyboard.press("Escape")
+                await page.wait_for_timeout(250)
+            except Exception:
+                pass
+            try:
+                await tb.click(timeout=6000, force=True)
+            except Exception:
+                eval_fn = getattr(tb, "evaluate", None)
+                if callable(eval_fn):
+                    await eval_fn("el => { el.focus(); el.click(); }")
+                else:
+                    raise
         try:
             current_tb = str(await tb.inner_text(timeout=800) or "").strip()
         except Exception:
@@ -9912,7 +10347,7 @@ async def _flow_activate_direct_command(
 
     # Never submit a bare command as a chat message on older layouts.
     selected = False
-    option_deadline = time.monotonic() + 2.0
+    option_deadline = time.monotonic() + 4.0
     while time.monotonic() < option_deadline:
         try:
             options = page.locator(".cdk-overlay-pane [role='option']")
@@ -10175,22 +10610,50 @@ async def _flow_open_or_create_project(
             f"Không tìm thấy nút tạo dự án Flow mới sau khi chờ Flow tải tối đa {FLOW_HOME_READY_TIMEOUT_MS // 1000} giây"
         )
 
+    await _flow_dismiss_walkthrough(page)
     try:
         await create_button.click(timeout=10000)
     except Exception as click_error:
-        # The Flow home page can leave its floating "New project" button
-        # covered by an animation/overlay even while it is visibly enabled.
-        # Reacquire the stable control and use a forced click as a fallback.
-        fallback_button = await _flow_find_create_project_button(page)
-        if fallback_button is None:
-            raise RuntimeError("Google Flow không thể chọn nút tạo dự án mới") from click_error
-        try:
-            await fallback_button.scroll_into_view_if_needed(timeout=5000)
-            await fallback_button.click(timeout=10000, force=True)
-        except Exception as fallback_error:
-            raise RuntimeError(
-                "Google Flow không thể chọn nút tạo dự án mới sau khi thử lại"
-            ) from fallback_error
+        # The Flow home page can navigate right as the click throws or leave
+        # its floating "New project" button covered by an overlay.
+        navigated_pid = _flow_project_id_from_url(page.url)
+        if not (navigated_pid and navigated_pid not in existing_projects):
+            await _flow_dismiss_walkthrough(page)
+            try:
+                await page.keyboard.press("Escape")
+            except Exception:
+                pass
+            fallback_button = None
+            for _attempt in range(3):
+                navigated_pid = _flow_project_id_from_url(page.url)
+                if navigated_pid and navigated_pid not in existing_projects:
+                    break
+                fallback_button = await _flow_find_create_project_button(page)
+                if fallback_button is not None:
+                    break
+                await page.wait_for_timeout(500)
+            navigated_pid = _flow_project_id_from_url(page.url)
+            if not (navigated_pid and navigated_pid not in existing_projects):
+                if fallback_button is None:
+                    raise RuntimeError("Google Flow không thể chọn nút tạo dự án mới") from click_error
+                try:
+                    await fallback_button.scroll_into_view_if_needed(timeout=5000)
+                    await fallback_button.click(timeout=10000, force=True)
+                except Exception as fallback_error:
+                    navigated_pid = _flow_project_id_from_url(page.url)
+                    if not (navigated_pid and navigated_pid not in existing_projects):
+                        eval_fn = getattr(fallback_button, "evaluate", None)
+                        if callable(eval_fn):
+                            try:
+                                await eval_fn("el => el.click()")
+                            except Exception:
+                                raise RuntimeError(
+                                    "Google Flow không thể chọn nút tạo dự án mới sau khi thử lại"
+                                ) from fallback_error
+                        else:
+                            raise RuntimeError(
+                                "Google Flow không thể chọn nút tạo dự án mới sau khi thử lại"
+                            ) from fallback_error
     for step in range(30):
         await page.wait_for_timeout(500)
         current_project_id = _flow_project_id_from_url(page.url)
@@ -11291,17 +11754,33 @@ async def _flow_click_send_button(page, send_button, prompt: str = "") -> None:
         return
     except Exception:
         await _flow_raise_if_credit_exhausted(page, prompt)
+        await _flow_dismiss_walkthrough(page)
         try:
             await page.keyboard.press("Escape")
             await page.wait_for_timeout(300)
         except Exception:
             pass
         refreshed = None
-        deadline = time.monotonic() + 3.0
+        retry_started = time.monotonic()
+        deadline = retry_started + 12.0
+        nudged_input = False
         while time.monotonic() < deadline:
             refreshed = await _flow_find_send_button(page)
             if refreshed is not None:
                 break
+            if not nudged_input and prompt and (time.monotonic() - retry_started) >= 4.0:
+                nudged_input = True
+                page_eval = getattr(page, "evaluate", None)
+                if callable(page_eval):
+                    try:
+                        await page_eval(
+                            """() => {
+                              const el = document.querySelector("flow-base-prompt-box [role='textbox'], flow-base-prompt-box [contenteditable='true']");
+                              if (el) el.dispatchEvent(new Event('input', { bubbles: true }));
+                            }"""
+                        )
+                    except Exception:
+                        pass
             try:
                 await page.wait_for_timeout(500)
             except Exception:
@@ -11309,7 +11788,7 @@ async def _flow_click_send_button(page, send_button, prompt: str = "") -> None:
         target = refreshed or send_button
         await _scroll_safe(target)
         try:
-            await target.click(timeout=6000)
+            await target.click(timeout=10000)
             return
         except Exception as second_exc:
             await _flow_raise_if_credit_exhausted(page, prompt)
@@ -11356,7 +11835,31 @@ async def _flow_start_project_chat(page, project_id: str) -> bool:
         return False
     if await _flow_prompt_reference_count(page):
         return False
-    await editor.fill("Reply only OK. Do not generate media.", timeout=5000)
+    await _flow_dismiss_walkthrough(page)
+    bootstrap_text = "Reply only OK. Do not generate media."
+    try:
+        await editor.fill(bootstrap_text, timeout=15000)
+    except Exception:
+        await _flow_dismiss_walkthrough(page)
+        try:
+            await page.keyboard.press("Escape")
+            await page.wait_for_timeout(250)
+        except Exception:
+            pass
+        try:
+            await editor.click(timeout=5000, force=True)
+        except Exception:
+            eval_fn = getattr(editor, "evaluate", None)
+            if callable(eval_fn):
+                await eval_fn("el => { el.focus(); el.click(); }")
+            else:
+                raise
+        keyboard = getattr(page, "keyboard", None)
+        insert_text = getattr(keyboard, "insert_text", None) if keyboard is not None else None
+        if callable(insert_text):
+            await insert_text(bootstrap_text)
+        else:
+            raise
     send = await _flow_find_send_button(page)
     if send is None:
         await editor.fill("")
@@ -11598,6 +12101,9 @@ async def _flow_submit_job(page, row: dict) -> tuple[object, set[str], str, set[
     if send_button is None:
         await _flow_raise_if_credit_exhausted(page, str(row.get("prompt") or ""))
         raise RuntimeError("Không tìm thấy nút gửi prompt của Google Flow")
+    submit_task_id = str(row.get("id") or "").strip()
+    if submit_task_id:
+        flow_batch_store.update(submit_task_id, submission_state="sending")
     await _flow_click_send_button(page, send_button, str(row.get("prompt") or ""))
     if is_video:
         await _flow_video_step_pause(page)
@@ -11671,16 +12177,25 @@ async def _flow_open_poll_only_job(
 
 
 async def _handle_flow_credit_exhaustion(account_name: str, task_id: str):
-    """Disable a depleted Flow profile and rotate active work through untried profiles."""
+    """Disable depleted Flow scope (video-only on video jobs) and rotate active work."""
     account_name = str(account_name or "").strip()
     task_id = str(task_id or "").strip()
-    reason = "Google Flow báo profile đã hết credit; đã tắt điều phối Flow cho profile này."
+    current = flow_batch_store.get(task_id) if task_id else None
+    exhausted_media_type = str((current or {}).get("media_type") or "image")
+    video_only = exhausted_media_type == "video"
+    reason = (
+        "Google Flow báo profile đã hết credit tạo video; đã tắt video Flow nhưng vẫn giữ tạo ảnh Flow."
+        if video_only
+        else "Google Flow báo profile đã hết credit; đã tắt điều phối Flow cho profile này."
+    )
     async with FLOW_BATCH_SELECTION_LOCK:
-        pool.set_flow_enabled(account_name, False, reason=reason)
+        if video_only:
+            pool.set_flow_video_enabled(account_name, False, reason=reason)
+        else:
+            pool.set_flow_enabled(account_name, False, reason=reason)
     retry_detail = ""
     retry_account = ""
     scheduled_profiles: set[str] = set()
-    current = flow_batch_store.get(task_id) if task_id else None
     if current and current.get("status") in {"submitting", "processing"}:
         tried = {
             str(name or "").strip()
@@ -11703,6 +12218,7 @@ async def _handle_flow_credit_exhaustion(account_name: str, task_id: str):
                     assignment = _select_flow_assignments(
                         1,
                         exclude_profile_names=tried,
+                        media_type=exhausted_media_type,
                     )[0]
                     retry_account, retry_email = assignment
                     previous_email = str(current.get("account_email") or account_name)
@@ -11716,7 +12232,7 @@ async def _handle_flow_credit_exhaustion(account_name: str, task_id: str):
                     )
                 if retried:
                     print(
-                        f"[flow] credit exhausted profile={account_name}; "
+                        f"[flow] credit exhausted profile={account_name} media={exhausted_media_type}; "
                         f"retry={retry_number} task={task_id} on profile={retry_account}",
                         flush=True,
                     )
@@ -11743,6 +12259,9 @@ async def _handle_flow_credit_exhaustion(account_name: str, task_id: str):
     # duplicate render. Keep them moving when another eligible Flow profile exists.
     queued_rows = flow_batch_store.queued_for_account(account_name, limit=None)
     for queued in queued_rows:
+        queued_media = str(queued.get("media_type") or "image")
+        if video_only and queued_media != "video":
+            continue
         queued_id = str(queued.get("id") or "").strip()
         if not queued_id:
             continue
@@ -11751,6 +12270,7 @@ async def _handle_flow_credit_exhaustion(account_name: str, task_id: str):
                 target_name, target_email = _select_flow_assignments(
                     1,
                     exclude_profile_names={account_name},
+                    media_type=queued_media,
                 )[0]
                 moved = flow_batch_store.reassign_queued(
                     queued_id,
@@ -11824,19 +12344,17 @@ async def _handle_flow_generation_failure(
         ]
         if str(name or "").strip()
     }
-    retry_count = max(
-        int(current.get("profile_retry_count") or 0),
-        int(current.get("credit_retry_count") or 0),
-    )
+    gen_retry_count = int(current.get("generation_retry_count") or 0)
     retry_detail = ""
     retry_account = ""
     retry_email = ""
-    if retry_count < 1:
+    if gen_retry_count < 1:
         try:
             async with FLOW_BATCH_SELECTION_LOCK:
                 retry_account, retry_email = _select_flow_assignments(
                     1,
                     exclude_profile_names=tried,
+                    media_type=media_type,
                 )[0]
                 retry_reason = (
                     "giới hạn tốc độ/quá tải"
@@ -11878,7 +12396,7 @@ async def _handle_flow_generation_failure(
         prefix = f"Google Flow tạm giới hạn yêu cầu tạo {media_label}"
     else:
         prefix = f"Google Flow từ chối tạo {media_label}"
-    if retry_count >= 1:
+    if gen_retry_count >= 1:
         error_message = (
             f"{prefix} sau hai lần thử trên hai profile. "
             f"Flow báo: {str(provider_message or f'Tạo {media_label} không thành công.')[:260]}"
@@ -11919,6 +12437,74 @@ async def _handle_flow_video_generation_failure(
     )
 
 
+async def _handle_flow_pre_submit_error(
+    account_name: str,
+    task_id: str,
+    exc: Exception,
+) -> bool:
+    """Retry a Flow job on another eligible profile when it fails before send-click."""
+    current = flow_batch_store.get(task_id) if task_id else None
+    if not current or current.get("status") not in {"queued", "submitting"}:
+        return False
+    media_type = str(current.get("media_type") or "image")
+    formatted_error = _format_flow_error(exc)
+    failure_code = _classify_flow_exception_code(exc)
+    submission_state = str(current.get("submission_state") or "queued").strip().lower()
+    retry_count = max(0, int(current.get("profile_retry_count") or 0))
+    max_retries = flow_batch_store.MAX_PRE_SUBMIT_PROFILE_SWITCHES
+
+    if submission_state in {"queued", "submitting"} and retry_count < max_retries:
+        tried = {
+            str(name or "").strip()
+            for name in [
+                *(current.get("profile_tried_accounts") or []),
+                *(current.get("credit_tried_accounts") or []),
+                account_name,
+            ]
+            if str(name or "").strip()
+        }
+        try:
+            async with FLOW_BATCH_SELECTION_LOCK:
+                retry_account, retry_email = _select_flow_assignments(
+                    1,
+                    exclude_profile_names=tried,
+                    media_type=media_type,
+                )[0]
+                retry_note = (
+                    f"Flow lỗi trên profile {account_name} trước khi gửi prompt; "
+                    f"đang chuyển sang {retry_account} ({retry_count + 1}/{max_retries}). "
+                    f"Lỗi: {formatted_error[:180]}"
+                )
+                retried = flow_batch_store.retry_after_pre_submit_error(
+                    task_id,
+                    account_name,
+                    retry_account,
+                    retry_email,
+                    retry_note,
+                    max_retries=max_retries,
+                )
+            if retried:
+                print(
+                    f"[flow-{media_type}] pre-submit error task={task_id}; "
+                    f"retrying on another profile ({account_name} -> {retry_account}): "
+                    f"{formatted_error[:180]}",
+                    flush=True,
+                )
+                _schedule_flow_profile(retry_account)
+                return True
+        except HTTPException:
+            pass
+
+    flow_batch_store.update(
+        task_id,
+        status="failed",
+        error=formatted_error,
+        failure_code=failure_code,
+        finished_at=time.time(),
+    )
+    return False
+
+
 def _fail_polling_flow_jobs_for_missing_profile(
     account_name: str, message: str, failure_code: str
 ) -> None:
@@ -11947,9 +12533,12 @@ async def _run_flow_profile(account_name: str):
     async with profile_lock:
         account_lock = pool.account_lock(account_name)
         manager = None
+        pool_slot = None
+        driver_broken = False
         context = None
         worker_session = None
         acquired_profile_lock = False
+        acquired_flow_slot = False
         pages: dict[str, dict] = {}
         project_baselines: dict[tuple[str, str], set[str]] = {}
         claimed_project_results: dict[tuple[str, str], set[str]] = defaultdict(set)
@@ -12010,12 +12599,16 @@ async def _run_flow_profile(account_name: str):
                     or not flow_batch_store.polling_for_account(account_name, limit=1)
                 ):
                     return
+            await FLOW_GENERATION_SEMAPHORE.acquire()
+            acquired_flow_slot = True
+            if not flow_batch_store.has_pending_for_account(account_name):
+                return
             proxy = await _run_slow_io(pool.proxy_for_account, account_name)
             try:
                 proxy_metadata = await _run_fast(pool.proxy_manager.account_public, account_name)
             except Exception:
                 proxy_metadata = {}
-            manager = await async_playwright().start()
+            pool_slot, manager = await _PLAYWRIGHT_DRIVER_POOL.acquire()
             startup_url = "https://flow.google.com/"
             context = await launch_account_context(
                 manager,
@@ -12240,13 +12833,7 @@ async def _run_flow_profile(account_name: str):
                                 media_type=str(current.get("media_type") or "image"),
                             )
                         else:
-                            flow_batch_store.update(
-                                task_id,
-                                status="failed",
-                                error=_format_flow_error(exc),
-                                failure_code=_classify_flow_exception_code(exc),
-                                finished_at=time.time(),
-                            )
+                            await _handle_flow_pre_submit_error(account_name, task_id, exc)
                         try:
                             await page.close()
                         except Exception:
@@ -12417,18 +13004,27 @@ async def _run_flow_profile(account_name: str):
                                     )
                                     continue
                         elif generated:
-                            result_source = generated[0]
-                            claimed_project_results[project_key].add(result_source)
-                            result_url = await _flow_save_image(
-                                state["page"],
-                                context,
-                                result_source,
-                                task_id,
-                            )
+                            result_url = ""
+                            saved_source = ""
+                            for candidate_source in generated:
+                                result_url = await _flow_save_image(
+                                    state["page"],
+                                    context,
+                                    candidate_source,
+                                    task_id,
+                                )
+                                if result_url:
+                                    saved_source = candidate_source
+                                    break
                             if not result_url:
+                                save_failures = int(state.get("image_save_failures") or 0) + 1
+                                state["image_save_failures"] = save_failures
+                                if save_failures < 3:
+                                    continue
                                 raise RuntimeError(
                                     "Google Flow đã tạo ảnh nhưng Gateway không lưu được file kết quả ổn định."
                                 )
+                            claimed_project_results[project_key].add(saved_source)
                             updated = flow_batch_store.update(
                                 task_id,
                                 status="completed",
@@ -12541,12 +13137,19 @@ async def _run_flow_profile(account_name: str):
         except Exception as exc:
             for row in flow_batch_store.active_for_account(account_name):
                 task_id = str(row.get("id") or "")
-                flow_batch_store.update(
-                    task_id,
-                    status="failed",
-                    error=(str(exc) or type(exc).__name__)[:500],
-                    finished_at=time.time(),
-                )
+                row_submission_state = str(row.get("submission_state") or "queued").strip().lower()
+                if (
+                    row.get("status") in {"queued", "submitting"}
+                    and row_submission_state in {"queued", "submitting"}
+                ):
+                    await _handle_flow_pre_submit_error(account_name, task_id, exc)
+                else:
+                    flow_batch_store.update(
+                        task_id,
+                        status="failed",
+                        error=(str(exc) or type(exc).__name__)[:500],
+                        finished_at=time.time(),
+                    )
         finally:
             for state in pages.values():
                 download_task = state.get("download_task")
@@ -12586,6 +13189,7 @@ async def _run_flow_profile(account_name: str):
                     promoted = {
                         "context": context,
                         "playwright": manager,
+                        "playwright_pool_slot": pool_slot,
                         "lock": account_lock,
                         "lock_acquired": acquired_profile_lock,
                         "opened_at": worker_session["opened_at"],
@@ -12606,17 +13210,20 @@ async def _run_flow_profile(account_name: str):
                     promoted["watch_task"] = asyncio.create_task(_watch_open_profile(account_name, promoted))
                     context = None
                     manager = None
+                    pool_slot = None
                     acquired_profile_lock = False
             if context is not None:
                 try:
                     await context.close()
                 except Exception:
                     pass
-            if manager is not None:
-                try:
-                    await manager.stop()
-                except Exception:
-                    pass
+            if pool_slot is not None:
+                await _PLAYWRIGHT_DRIVER_POOL.release(pool_slot, broken=driver_broken)
+                pool_slot = None
+                manager = None
+            if acquired_flow_slot:
+                FLOW_GENERATION_SEMAPHORE.release()
+                acquired_flow_slot = False
             if acquired_profile_lock and account_lock.locked():
                 account_lock.release()
 
@@ -12672,11 +13279,11 @@ async def _enqueue_flow_image(
         reference_images,
     )
     if body.account_email:
-        _resolve_enabled_flow_profile(body.account_email)
+        _resolve_enabled_flow_profile(body.account_email, media_type="image")
     normalized_owner_email = _normalize_owner_email(owner_email)
 
     async with FLOW_BATCH_SELECTION_LOCK:
-        assignments = _select_flow_assignments(1, body.account_email)
+        assignments = _select_flow_assignments(1, body.account_email, media_type="image")
         batch_id = uuid.uuid4().hex
         account_name, account_email = assignments[0]
         rows = [{
@@ -12740,11 +13347,11 @@ async def _enqueue_flow_video(
         reference_images,
     )
     if body.account_email:
-        _resolve_enabled_flow_profile(body.account_email)
+        _resolve_enabled_flow_profile(body.account_email, media_type="video")
     normalized_owner_email = _normalize_owner_email(owner_email)
 
     async with FLOW_BATCH_SELECTION_LOCK:
-        assignments = _select_flow_assignments(1, body.account_email)
+        assignments = _select_flow_assignments(1, body.account_email, media_type="video")
         batch_id = uuid.uuid4().hex
         account_name, account_email = assignments[0]
         row = {
@@ -13077,20 +13684,23 @@ async def admin_flow_image_jobs(
     owner_id = _signed_studio_owner(x_dola_owner, x_dola_internal_signature)
     if x_dola_owner and not owner_id:
         raise HTTPException(403, "Không xác thực được người dùng Dola Studio")
-    email_map = store.owner_email_map()
-    jobs = flow_batch_store.recent(limit, owner_id=owner_id, media_type="image")
-    return {
-        "jobs": [
-            _flow_job_response(
-                row,
-                include_billing=True,
-                include_owner=True,
-                owner_email_map=email_map,
-            )
-            for row in jobs
-        ],
-        "total": len(jobs),
-    }
+    def query_flow_image_jobs():
+        email_map = _cached_owner_email_map()
+        jobs = flow_batch_store.recent(limit, owner_id=owner_id, media_type="image")
+        return {
+            "jobs": [
+                _flow_job_response(
+                    row,
+                    include_billing=True,
+                    include_owner=True,
+                    owner_email_map=email_map,
+                )
+                for row in jobs
+            ],
+            "total": len(jobs),
+        }
+
+    return await _run_fast(query_flow_image_jobs)
 
 
 async def _recover_flow_image_preview(row: dict) -> str:
@@ -13144,6 +13754,8 @@ async def _recover_flow_image_preview(row: dict) -> str:
         raise RuntimeError("Profile Flow đang xử lý job khác; hãy thử khôi phục lại sau") from exc
 
     manager = None
+    pool_slot = None
+    driver_broken = False
     context = None
     page = None
     account_lock = pool.account_lock(account_name)
@@ -13164,7 +13776,7 @@ async def _recover_flow_image_preview(row: dict) -> str:
             await account_lock.acquire()
             acquired_account_lock = True
             proxy = await _run_slow_io(pool.proxy_for_account, account_name)
-            manager = await async_playwright().start()
+            pool_slot, manager = await _PLAYWRIGHT_DRIVER_POOL.acquire()
             context = await launch_account_context(
                 manager,
                 account_name,
@@ -13234,6 +13846,7 @@ async def _recover_flow_image_preview(row: dict) -> str:
     except RuntimeError:
         raise
     except Exception as exc:
+        driver_broken = context is None or _is_playwright_driver_broken_error(exc)
         raise RuntimeError(f"Không thể khôi phục ảnh từ profile Flow: {str(exc)[:240]}") from exc
     finally:
         if opened_page and page is not None:
@@ -13246,11 +13859,10 @@ async def _recover_flow_image_preview(row: dict) -> str:
                 await context.close()
             except Exception:
                 pass
-        if manager is not None:
-            try:
-                await manager.stop()
-            except Exception:
-                pass
+        if pool_slot is not None:
+            await _PLAYWRIGHT_DRIVER_POOL.release(pool_slot, broken=driver_broken)
+            pool_slot = None
+            manager = None
         if acquired_account_lock and account_lock.locked():
             account_lock.release()
         if profile_lock.locked():
@@ -13338,8 +13950,16 @@ async def admin_flow_image_jobs_billing_pending(
     owner_id = _signed_studio_owner(x_dola_owner, x_dola_internal_signature)
     if x_dola_owner and not owner_id:
         raise HTTPException(403, "Không xác thực được người dùng Dola Studio")
-    jobs = flow_batch_store.pending_billing(owner_id=owner_id, media_type="image", limit=limit)
-    return {"jobs": [_flow_job_response(row, include_billing=True) for row in jobs], "total": len(jobs)}
+    def query_flow_billing_pending():
+        jobs = flow_batch_store.pending_billing(
+            owner_id=owner_id, media_type="image", limit=limit
+        )
+        return {
+            "jobs": [_flow_job_response(row, include_billing=True) for row in jobs],
+            "total": len(jobs),
+        }
+
+    return await _run_fast(query_flow_billing_pending)
 
 
 @app.post("/api/admin/flow/images/jobs/{task_id}/credit-settlement")
@@ -13448,6 +14068,7 @@ async def admin_flow_video_jobs(
     status: str | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
+    search: str | None = None,
     x_admin_key: str | None = Header(default=None),
     x_dola_owner: str | None = Header(default=None, alias="X-Dola-Owner"),
     x_dola_internal_signature: str | None = Header(default=None, alias="X-Dola-Internal-Signature"),
@@ -13470,6 +14091,8 @@ async def admin_flow_video_jobs(
             status=status,
             created_after=created_after,
             created_before=created_before,
+            search=search,
+            compact=compact,
         )
         total = flow_batch_store.count(
             owner_id=owner_id,
@@ -13477,12 +14100,14 @@ async def admin_flow_video_jobs(
             status=status,
             created_after=created_after,
             created_before=created_before,
+            search=search,
         )
         status_counts = flow_batch_store.status_counts(
             owner_id=owner_id,
             media_type="video",
             created_after=created_after,
             created_before=created_before,
+            search=search,
         )
         result = {
             "jobs": [
@@ -13666,7 +14291,7 @@ async def admin_flow_video_jobs_bulk_delete(
                     billing_job_id=row.get("billing_job_id") or task_id,
                     quantity=row.get("billing_quantity") or 1,
                     successful_units=1 if outcome == "succeeded" else 0,
-                    base_url=config.MAIVIDEO_PUBLIC_URL,
+                    base_url=config.MAIVIDEO_LOCAL_URL,
                     outcome=outcome,
                 )
                 await asyncio.to_thread(flow_batch_store.set_billing_status, task_id, settlement_status)
@@ -14423,10 +15048,12 @@ async def _verify_flow_profile_session(account_name: str) -> bool:
         raise FileNotFoundError(f"Profile does not exist: {account_name}")
 
     manager = None
+    pool_slot = None
+    driver_broken = False
     context = None
     async with pool.account_lock(account_name):
         try:
-            manager = await async_playwright().start()
+            pool_slot, manager = await _PLAYWRIGHT_DRIVER_POOL.acquire()
             proxy = await _run_slow_io(pool.proxy_for_account, account_name)
             context = await launch_account_context(
                 manager,
@@ -14459,17 +15086,19 @@ async def _verify_flow_profile_session(account_name: str) -> bool:
                 await page.wait_for_timeout(700)
 
             raise RuntimeError("Google Flow chưa hiện rõ trạng thái đăng nhập; giữ nguyên trạng thái đã lưu.")
+        except Exception as exc:
+            driver_broken = context is None or _is_playwright_driver_broken_error(exc)
+            raise
         finally:
             if context is not None:
                 try:
                     await context.close()
                 except Exception:
                     pass
-            if manager is not None:
-                try:
-                    await manager.stop()
-                except Exception:
-                    pass
+            if pool_slot is not None:
+                await _PLAYWRIGHT_DRIVER_POOL.release(pool_slot, broken=driver_broken)
+                pool_slot = None
+                manager = None
 
 
 async def _verify_muse_profile_session(account_name: str) -> bool:
@@ -14478,10 +15107,12 @@ async def _verify_muse_profile_session(account_name: str) -> bool:
         raise FileNotFoundError(f"Profile does not exist: {account_name}")
 
     manager = None
+    pool_slot = None
+    driver_broken = False
     context = None
     async with pool.account_lock(account_name):
         try:
-            manager = await async_playwright().start()
+            pool_slot, manager = await _PLAYWRIGHT_DRIVER_POOL.acquire()
             proxy = await _run_slow_io(pool.proxy_for_account, account_name)
             context = await launch_account_context(
                 manager,
@@ -14519,17 +15150,19 @@ async def _verify_muse_profile_session(account_name: str) -> bool:
                 await page.wait_for_timeout(700)
 
             raise RuntimeError("Muse chưa hiện rõ trạng thái đăng nhập; giữ nguyên trạng thái đã lưu.")
+        except Exception as exc:
+            driver_broken = context is None or _is_playwright_driver_broken_error(exc)
+            raise
         finally:
             if context is not None:
                 try:
                     await context.close()
                 except Exception:
                     pass
-            if manager is not None:
-                try:
-                    await manager.stop()
-                except Exception:
-                    pass
+            if pool_slot is not None:
+                await _PLAYWRIGHT_DRIVER_POOL.release(pool_slot, broken=driver_broken)
+                pool_slot = None
+                manager = None
 
 
 async def _muse_wait_for_authenticated(page, timeout_sec: int = 15) -> bool:
@@ -15133,7 +15766,7 @@ def _schedule_muse_chat_switcher_retry(row: dict) -> tuple[str, str]:
         or current.get("conversation_url")
     ):
         return "state_changed", ""
-    if _muse_profile_retry_count(current) >= 1:
+    if _muse_profile_retry_count(current) >= MUSE_PRE_SUBMIT_PROFILE_RETRY_LIMIT:
         return "retry_exhausted", ""
 
     tried_accounts = [
@@ -15157,6 +15790,7 @@ def _schedule_muse_chat_switcher_retry(row: dict) -> tuple[str, str]:
         failed_account,
         next_account,
         next_email,
+        max_retries=MUSE_PRE_SUBMIT_PROFILE_RETRY_LIMIT,
     ):
         return "state_changed", ""
     print(
@@ -15290,8 +15924,11 @@ def _finish_muse_thread_url_retry(
     return "failed"
 
 
+MUSE_REGION_RETRY_LIMIT = 5
+
+
 def _schedule_muse_profile_restriction_retry(row: dict) -> tuple[str, str]:
-    """Retry an explicit country/region refusal once on a different Muse profile."""
+    """Retry an explicit country/region refusal on different Muse profiles up to the bounded limit."""
     task_id = str(row.get("id") or "").strip()
     current = muse_batch_store.get(task_id) if task_id else None
     if (
@@ -15303,12 +15940,13 @@ def _schedule_muse_profile_restriction_retry(row: dict) -> tuple[str, str]:
         or current.get("selected_artifact_label")
     ):
         return "state_changed", ""
-    if _muse_profile_retry_count(current) >= 1:
+    if _muse_profile_retry_count(current) >= MUSE_REGION_RETRY_LIMIT:
         return "retry_exhausted", ""
 
     tried_accounts = [
         *(current.get("prompt_refusal_tried_accounts") or []),
         *(current.get("automatic_profile_tried_accounts") or []),
+        *(current.get("reference_image_tried_accounts") or []),
     ]
     excluded = {str(name).strip() for name in tried_accounts if str(name).strip()}
     failed_account = str(current.get("account") or "").strip()
@@ -15327,6 +15965,7 @@ def _schedule_muse_profile_restriction_retry(row: dict) -> tuple[str, str]:
         failed_account,
         next_account,
         next_email,
+        max_retries=MUSE_REGION_RETRY_LIMIT,
     ):
         return "state_changed", ""
     print(
@@ -15844,17 +16483,23 @@ async def _run_muse_batch(
         account_lock = pool.account_lock(account_name)
         profile_session = OPEN_PROFILE_SESSIONS.get(account_name)
         manager = None
+        pool_slot = None
+        driver_broken = False
         context = None
         reference_root = None
         acquired_profile_lock = False
         owns_context = False
-        show_muse_window = any(row.get("media_type") == "video" for row in rows)
+        show_muse_window = (not config.MUSE_VIDEO_HEADLESS) and any(
+            row.get("media_type") == "video" for row in rows
+        )
         try:
             rows = _muse_worker_current_rows(rows, account_name)
             if not rows:
                 return
             selected_ids = {str(row.get("id") or "") for row in rows}
-            show_muse_window = any(row.get("media_type") == "video" for row in rows)
+            show_muse_window = (not config.MUSE_VIDEO_HEADLESS) and any(
+                row.get("media_type") == "video" for row in rows
+            )
             if profile_session and not profile_session.get("cleaned"):
                 context = profile_session.get("context")
             else:
@@ -15892,7 +16537,7 @@ async def _run_muse_batch(
                         and startup_row.get("submission_state") == "polling"
                         else None
                     )
-                    manager = await async_playwright().start()
+                    pool_slot, manager = await _PLAYWRIGHT_DRIVER_POOL.acquire()
                     proxy = await _run_slow_io(pool.proxy_for_account, account_name)
                     context = await launch_account_context(
                         manager,
@@ -16354,7 +16999,7 @@ async def _run_muse_batch(
                         if outcome == "no_alternate_profile" and detail:
                             retry_note = f" Không còn profile Muse khác phù hợp: {detail}. Prompt chưa được gửi."
                         elif outcome == "retry_exhausted":
-                            retry_note = " Đã dùng hết một lần thử trên profile Muse khác; prompt chưa được gửi."
+                            retry_note = f" Đã dùng hết {MUSE_PRE_SUBMIT_PROFILE_RETRY_LIMIT} lần chuyển sang profile Muse khác; prompt chưa được gửi."
                         muse_batch_store.update(
                             task_id,
                             status="failed",
@@ -16431,8 +17076,7 @@ async def _run_muse_batch(
                         )
                     break
                 except MuseLoginRequiredError as exc:
-                    if isinstance(exc, MuseProfileDisconnectedError):
-                        pool.set_muse_enabled(account_name, False, reason=str(exc))
+                    pool.set_muse_enabled(account_name, False, reason=str(exc))
                     pool.set_muse_login_status(account_name, False)
                     outcome = "pinned"
                     detail = ""
@@ -16444,7 +17088,7 @@ async def _run_muse_batch(
                         if outcome == "no_alternate_profile" and detail:
                             message += f" Không còn profile Muse khác phù hợp: {detail}"
                         elif outcome == "retry_exhausted":
-                            message += " Job đã dùng hết một lần chuyển sang profile Muse khác."
+                            message += f" Đã dùng hết {MUSE_PRE_SUBMIT_PROFILE_RETRY_LIMIT} lần chuyển sang profile Muse khác."
                         muse_batch_store.update(
                             task_id,
                             status="failed",
@@ -16588,7 +17232,7 @@ async def _run_muse_batch(
                                 if outcome == "no_alternate_profile" and detail:
                                     retry_note += f" Không còn profile Muse khác phù hợp: {detail}"
                                 elif outcome == "retry_exhausted":
-                                    retry_note += " Tác vụ đã dùng hết một lần thử lại trên profile khác."
+                                    retry_note += f" Tác vụ đã đạt giới hạn {MUSE_REGION_RETRY_LIMIT} lần chuyển profile khác."
                                 muse_batch_store.update(
                                     task_id,
                                     status="failed",
@@ -16885,11 +17529,10 @@ async def _run_muse_batch(
                     await context.close()
                 except Exception:
                     pass
-            if manager is not None:
-                try:
-                    await manager.stop()
-                except Exception:
-                    pass
+            if pool_slot is not None:
+                await _PLAYWRIGHT_DRIVER_POOL.release(pool_slot, broken=driver_broken)
+                pool_slot = None
+                manager = None
             if acquired_profile_lock and account_lock.locked():
                 account_lock.release()
 
@@ -17561,7 +18204,7 @@ async def _settle_public_muse_image_billing(rows: list[dict], token: str | None)
             billing_job_id=billing.get("billing_job_id"),
             quantity=billing.get("billing_quantity"),
             successful_units=successful_units,
-            base_url=config.MAIVIDEO_PUBLIC_URL,
+            base_url=config.MAIVIDEO_LOCAL_URL,
             outcome=outcome,
             reason=next((row.get("error") for row in billing_rows if row.get("error")), "Không có ảnh nào được tạo thành công."),
         )
@@ -17606,7 +18249,7 @@ async def _settle_public_muse_video_billing(rows: list[dict], token: str | None)
             billing_job_id=billing_job_id,
             quantity=billing.get("billing_quantity"),
             successful_units=successful_units,
-            base_url=config.MAIVIDEO_PUBLIC_URL,
+            base_url=config.MAIVIDEO_LOCAL_URL,
             outcome=outcome,
             reason=next((row.get("error") for row in billing_rows if row.get("error")), "Không có video nào có file kết quả."),
         )
@@ -18004,6 +18647,7 @@ async def admin_muse_jobs(
     status: str | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
+    search: str | None = None,
     include_owners: bool = False,
     compact: bool = False,
     x_admin_key: str | None = Header(default=None),
@@ -18012,6 +18656,7 @@ async def admin_muse_jobs(
     if media_type and media_type not in {"image", "video"}:
         raise HTTPException(422, "media_type phải là image hoặc video")
     created_after, created_before = _parse_vn_date_bounds(date_from, date_to)
+    normalized_search = str(search or "").strip()[:200].lower()
     selected_owner_id = None
     if owner_id:
         selected_owner_id = "unassigned" if owner_id.strip().lower() == "unassigned" else _normalize_owner_id(owner_id, required=True)
@@ -18030,6 +18675,14 @@ async def admin_muse_jobs(
                 jobs = [row for row in jobs if float(row.get("created_at") or 0) >= created_after]
             if created_before is not None:
                 jobs = [row for row in jobs if float(row.get("created_at") or 0) < created_before]
+            if normalized_search:
+                jobs = [
+                    row for row in jobs
+                    if normalized_search in str(row.get("id") or "").lower()
+                    or normalized_search in str(row.get("prompt") or "").lower()
+                    or normalized_search in str(row.get("account_email") or "").lower()
+                    or normalized_search in str(row.get("account") or "").lower()
+                ]
             total = len(jobs)
             status_counts = {
                 "total": total,
@@ -18060,6 +18713,8 @@ async def admin_muse_jobs(
                 status=status,
                 created_after=created_after,
                 created_before=created_before,
+                search=normalized_search or None,
+                compact=compact,
             )
             total = muse_batch_store.count(
                 owner_id=selected_owner_id,
@@ -18067,12 +18722,14 @@ async def admin_muse_jobs(
                 status=status,
                 created_after=created_after,
                 created_before=created_before,
+                search=normalized_search or None,
             )
             status_counts = muse_batch_store.status_counts(
                 owner_id=selected_owner_id,
                 media_type=media_type,
                 created_after=created_after,
                 created_before=created_before,
+                search=normalized_search or None,
             )
             has_more = page_offset + len(jobs) < total
         payload = {
@@ -18315,6 +18972,92 @@ async def admin_muse_cancel_job(
 class ImageBulkCancelRequest(BaseModel):
     muse_ids: list[str] = Field(default_factory=list, max_length=200)
     flow_ids: list[str] = Field(default_factory=list, max_length=200)
+
+
+class ImageHistoryBulkDeleteRequest(BaseModel):
+    provider: Literal["all", "muse", "flow"] = "all"
+    status: Literal["all", "completed", "failed", "cancelled"] = "all"
+    search: str = Field(default="", max_length=200)
+    owner_filter: str = Field(default="", max_length=64)
+    admin_scope: bool = False
+
+
+@app.post("/api/admin/images/bulk-delete")
+async def admin_images_bulk_delete(
+    body: ImageHistoryBulkDeleteRequest,
+    x_admin_key: str | None = Header(default=None),
+    x_dola_owner: str | None = Header(default=None, alias="X-Dola-Owner"),
+    x_dola_internal_signature: str | None = Header(default=None, alias="X-Dola-Internal-Signature"),
+):
+    """Bulk delete all terminal Muse/Flow images matching the current filters."""
+    _admin_auth(x_admin_key)
+    owner = _signed_studio_owner(x_dola_owner, x_dola_internal_signature)
+    if not owner:
+        raise HTTPException(403, "Không xác thực được người dùng Dola Studio")
+    if body.admin_scope:
+        raw_filter = str(body.owner_filter or "").strip().lower()
+        if raw_filter == "unassigned":
+            effective_owner = "unassigned"
+        elif re.fullmatch(r"[a-f0-9]{64}", raw_filter):
+            effective_owner = raw_filter
+        else:
+            effective_owner = None
+    else:
+        effective_owner = owner
+
+    chunk_limit = max(1, int(config.IMAGE_RETENTION_BATCH_SIZE))
+    muse_deleted = 0
+    flow_deleted = 0
+    files_deleted = 0
+    file_errors = 0
+    if body.provider in ("all", "muse"):
+        while True:
+            muse_rows = await _run_slow_io(
+                lambda: muse_batch_store.delete_matching_images(
+                    owner_id=effective_owner,
+                    status=body.status,
+                    search=body.search,
+                    limit=chunk_limit,
+                )
+            )
+            if not muse_rows:
+                break
+            muse_deleted += len(muse_rows)
+            deleted_count, error_count = await _run_slow_io(
+                _cleanup_expired_image_files, muse_rows, []
+            )
+            files_deleted += deleted_count
+            file_errors += error_count
+            if len(muse_rows) < chunk_limit:
+                break
+    if body.provider in ("all", "flow"):
+        while True:
+            flow_rows = await _run_slow_io(
+                lambda: flow_batch_store.delete_matching_images(
+                    owner_id=effective_owner,
+                    status=body.status,
+                    search=body.search,
+                    limit=chunk_limit,
+                )
+            )
+            if not flow_rows:
+                break
+            flow_deleted += len(flow_rows)
+            deleted_count, error_count = await _run_slow_io(
+                _cleanup_expired_image_files, [], flow_rows
+            )
+            files_deleted += deleted_count
+            file_errors += error_count
+            if len(flow_rows) < chunk_limit:
+                break
+    return {
+        "ok": True,
+        "muse_deleted": muse_deleted,
+        "flow_deleted": flow_deleted,
+        "total_deleted": muse_deleted + flow_deleted,
+        "files_deleted": files_deleted,
+        "file_errors": file_errors,
+    }
 
 
 @app.post("/api/admin/images/delete-cancelled")
@@ -19106,13 +19849,16 @@ async def admin_tasks_status(ids: str = "", x_admin_key: str | None = Header(def
         raise HTTPException(422, "ids must contain at least one task id")
     if len(task_ids) > 100:
         raise HTTPException(422, "A maximum of 100 task ids can be queried at once")
-    return {
-        "tasks": [
-            _task_status_response(row)
-            for task_id in task_ids
-            if (row := store.get(task_id))
-        ]
-    }
+    def query_task_statuses():
+        return {
+            "tasks": [
+                _task_status_response(row)
+                for task_id in task_ids
+                if (row := store.get(task_id))
+            ]
+        }
+
+    return await _run_fast(query_task_statuses)
 
 
 async def admin_retry_no_video(

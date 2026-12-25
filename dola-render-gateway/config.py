@@ -159,6 +159,7 @@ MAX_PENDING_TASKS = int(os.getenv("DOLA_MAX_PENDING_TASKS", "100"))
 # the default low so bulk batches do not overwhelm the desktop with profile
 # windows; deployments can raise it deliberately when the host has capacity.
 MUSE_MAX_CONCURRENCY = min(64, max(1, int(os.getenv("DOLA_MUSE_MAX_CONCURRENCY", "2"))))
+FLOW_MAX_CONCURRENCY = min(32, max(1, int(os.getenv("DOLA_FLOW_MAX_CONCURRENCY", "6"))))
 FAST_EXECUTOR_WORKERS = max(4, min(64, int(os.getenv("DOLA_FAST_EXECUTOR_WORKERS", "16"))))
 SLOW_IO_EXECUTOR_WORKERS = max(8, min(128, int(os.getenv("DOLA_SLOW_IO_EXECUTOR_WORKERS", "32"))))
 MUSE_VIDEO_HEADLESS = os.getenv("DOLA_MUSE_VIDEO_HEADLESS", "0").strip().lower() in {
@@ -174,7 +175,7 @@ BROWSER_LAUNCH_STAGGER_SEC = max(
 # Application cap for Dola web video prompts. Dola does not publish a stable
 # numeric limit; Python slicing by Unicode code point matches the Studio's
 # Array.from-based counter/truncation.
-MAX_PROMPT_CHARS = max(1, int(os.getenv("DOLA_MAX_PROMPT_CHARS", "12000")))
+MAX_PROMPT_CHARS = max(1, int(os.getenv("DOLA_MAX_PROMPT_CHARS", "20000")))
 PROMPT_KEY_DELAY_MS = max(1, min(100, int(os.getenv("DOLA_PROMPT_KEY_DELAY_MS", "1"))))
 
 # The video composer can commit a long contenteditable prompt and mount its
@@ -388,6 +389,10 @@ EXTENSION_ENABLED = os.getenv("DOLA_EXTENSION_ENABLED", "1") == "1"
 MAIVIDEO_PUBLIC_URL = os.getenv(
     "MAIVIDEO_PUBLIC_URL", "https://maivideo.top"
 ).rstrip("/")
+MAIVIDEO_LOCAL_URL = (
+    os.getenv("MAIVIDEO_LOCAL_URL", "").strip().rstrip("/")
+    or MAIVIDEO_PUBLIC_URL
+)
 MAIVIDEO_API_KEY = os.getenv("MAIVIDEO_API_KEY", "").strip()
 MAIVIDEO_AUTH_TOKEN = os.getenv("MAIVIDEO_AUTH_TOKEN", "").strip()
 ALLOWED_MAIVIDEO_IMAGE_MODELS = (
@@ -444,3 +449,13 @@ REFERENCE_IMAGE_MAX_COUNT = int(os.getenv("DOLA_REFERENCE_IMAGE_MAX_COUNT", "30"
 
 # Extended generation window for reference image tasks (seconds)
 REFERENCE_VIDEO_TIMEOUT = int(os.getenv("DOLA_REFERENCE_VIDEO_TIMEOUT", "900"))
+
+# Automatic cleanup for terminal image history (Muse & Flow) older than N days.
+# Set DOLA_IMAGE_RETENTION_DAYS=0 to disable automatic image cleanup.
+IMAGE_RETENTION_DAYS = max(0, int(os.getenv("DOLA_IMAGE_RETENTION_DAYS", "3")))
+IMAGE_RETENTION_CHECK_INTERVAL_SEC = max(
+    60, int(os.getenv("DOLA_IMAGE_RETENTION_CHECK_INTERVAL_SEC", "3600"))
+)
+IMAGE_RETENTION_BATCH_SIZE = max(
+    10, min(1000, int(os.getenv("DOLA_IMAGE_RETENTION_BATCH_SIZE", "500")))
+)

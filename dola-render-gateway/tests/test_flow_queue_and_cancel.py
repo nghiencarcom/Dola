@@ -123,6 +123,9 @@ class FlowQueueAndCancelTests(unittest.IsolatedAsyncioTestCase):
                 def set_flow_enabled(self, *_args, **_kwargs):
                     return None
 
+                def set_flow_video_enabled(self, *_args, **_kwargs):
+                    return None
+
             with (
                 patch.object(server, "flow_batch_store", store),
                 patch.object(server, "pool", Pool()),

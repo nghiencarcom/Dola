@@ -39,7 +39,7 @@ def _canonicalize_explicit_video_ratios(value) -> str:
     )
 
 
-def pro_video_prompt(value, ratio="16:9", duration=15, max_chars=12000):
+def pro_video_prompt(value, ratio="16:9", duration=15, max_chars=20000):
     """Build the final Pro chat request, reserving space for its parameters.
 
     Add the textual ratio suffix only when the user's prompt does not already
@@ -205,7 +205,7 @@ def video_prompt(value, max_chars=None):
     return text
 
 
-def ensure_sketch_color_restoration(prompt, max_chars=12000):
+def ensure_sketch_color_restoration(prompt, max_chars=20000):
     """Add the canonical color-restoration guidance exactly once.
 
     Automatic sketch recovery can run after the original Studio request has

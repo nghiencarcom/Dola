@@ -5,7 +5,7 @@ const nextConfig = {
   distDir: process.env.NEXT_DIST_DIR || ".next",
   poweredByHeader: false,
   // Includes the entire proxied request body, including Base64 and JSON.
-  experimental: { proxyClientMaxBodySize: "20mb" },
+  experimental: { proxyClientMaxBodySize: "50mb", proxyTimeout: 120000 },
   allowedDevOrigins: [
     "127.0.0.1",
     "localhost",

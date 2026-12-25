@@ -15,7 +15,17 @@ export async function GET(request) {
   if (requestUrl.searchParams.get("offset")) params.set("offset", requestUrl.searchParams.get("offset"));
   if (requestUrl.searchParams.get("batch_id")) params.set("batch_id", requestUrl.searchParams.get("batch_id"));
   if (!access.isAdmin) params.set("owner_id", access.ownerId);
-  else if (requestUrl.searchParams.get("owner_id")) params.set("owner_id", requestUrl.searchParams.get("owner_id"));
+  else {
+    const requestedOwner = String(requestUrl.searchParams.get("owner_id") || "").trim().toLowerCase();
+    if (requestedOwner && requestedOwner !== "all") {
+      if (requestedOwner === "me") params.set("owner_id", access.ownerId);
+      else if (requestedOwner === "unassigned" || /^[a-f0-9]{64}$/.test(requestedOwner)) {
+        params.set("owner_id", requestedOwner);
+      } else {
+        return NextResponse.json({ error: "Người dùng không hợp lệ" }, { status: 400 });
+      }
+    }
+  }
   if (["image", "video"].includes(requestUrl.searchParams.get("media_type"))) {
     params.set("media_type", requestUrl.searchParams.get("media_type"));
   }
@@ -27,6 +37,8 @@ export async function GET(request) {
   const dateTo = String(requestUrl.searchParams.get("date_to") || "").trim();
   if (/^\d{4}-\d{2}-\d{2}$/.test(dateFrom)) params.set("date_from", dateFrom);
   if (/^\d{4}-\d{2}-\d{2}$/.test(dateTo)) params.set("date_to", dateTo);
+  const search = String(requestUrl.searchParams.get("search") || "").trim().slice(0, 200);
+  if (search) params.set("search", search);
   const compact = requestUrl.searchParams.get("compact") === "1"
     || requestUrl.searchParams.get("compact") === "true";
   if (compact) params.set("compact", "true");
@@ -38,7 +50,7 @@ export async function GET(request) {
       fetch(gatewayEndpoint("/api/admin/muse/jobs" + (params.size ? "?" + params.toString() : "")), {
         cache: "no-store",
         headers: gatewayAdminHeaders(request),
-        signal: AbortSignal.timeout(10000),
+        signal: AbortSignal.timeout(15000),
       }),
       access.isAdmin ? getAdminOwnerLabels(request) : Promise.resolve(new Map()),
     ]);

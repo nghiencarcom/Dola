@@ -253,7 +253,7 @@ async def _create_one(
         raise SketchFallbackError("Ảnh tham chiếu không phải URL hợp lệ để tạo ảnh chì.")
     payload = await _read_json(
         session,
-        config.MAIVIDEO_PUBLIC_URL + "/api/v1/image-generation",
+        config.MAIVIDEO_LOCAL_URL + "/api/v1/image-generation",
         method="POST",
         body={
             "prompt": PENCIL_SKETCH_PROMPT,
@@ -275,7 +275,7 @@ async def _create_one(
     while time.monotonic() < deadline:
         status_payload = await _read_json(
             session,
-            config.MAIVIDEO_PUBLIC_URL + "/api/v1/image-generation/" + quote(image_job_id, safe=""),
+            config.MAIVIDEO_LOCAL_URL + "/api/v1/image-generation/" + quote(image_job_id, safe=""),
         )
         session_id = _session_id(status_payload, session_id)
         last_status = _job_status(status_payload) or last_status

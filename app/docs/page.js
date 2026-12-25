@@ -166,7 +166,7 @@ export default function ApiDocsPage() {
 
             <div className="api-docs-subsection">
               <h3>Tạo ảnh Flow</h3>
-              <p>Mỗi request nhận đúng một prompt và tạo đúng một job ảnh. Muốn tạo nhiều ảnh, gửi request riêng cho từng prompt. Prompt tối đa 12.000 ký tự.</p>
+              <p>Mỗi request nhận đúng một prompt và tạo đúng một job ảnh. Muốn tạo nhiều ảnh, gửi request riêng cho từng prompt. Prompt tối đa 20.000 ký tự.</p>
               <dl className="api-docs-fields">
                 <div><dt><code>prompt</code> · string · bắt buộc</dt><dd>Một prompt tạo một ảnh Flow.</dd></div>
                 <div><dt><code>model</code> · string</dt><dd><code>flow-nano-banana-3</code> (mặc định), <code>flow-nano-banana-2-1</code> hoặc <code>flow-nano-banana-2-lite</code>.</dd></div>
@@ -187,7 +187,7 @@ export default function ApiDocsPage() {
 
             <div className="api-docs-subsection">
               <h3>Tạo video Flow</h3>
-              <p>Mỗi request tạo một video với model <code>flow-omni-1.2-flash</code>. Prompt tối đa 12.000 ký tự.</p>
+              <p>Mỗi request tạo một video với model <code>flow-omni-1.2-flash</code>. Prompt tối đa 20.000 ký tự.</p>
               <dl className="api-docs-fields">
                 <div><dt><code>prompt</code> · string · bắt buộc</dt><dd>Một prompt video.</dd></div>
                 <div><dt><code>model</code> · string</dt><dd>Chỉ nhận <code>flow-omni-1.2-flash</code> (Omni 1.2 Flash).</dd></div>

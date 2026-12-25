@@ -37,7 +37,7 @@ const ACTIVE_STATUSES = new Set(["queued", "submitting", "processing"]);
 const RECREATABLE_STATUSES = new Set(["failed", "cancelled", "completed"]);
 const RATIOS = ["9:16", "16:9", "1:1", "4:3", "3:4"];
 const DURATIONS = Array.from({ length: 26 }, (_, index) => index + 5);
-const MAX_MUSE_PROMPT_CHARS = 12000;
+const MAX_MUSE_PROMPT_CHARS = 20000;
 const IMAGE_HISTORY_PAGE_SIZE = 200;
 const FLOW_IMAGE_MODELS = [
   { value: "flow-nano-banana-3", label: "Nano Banana 3" },
@@ -550,6 +550,7 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
   const [cancellingJobId, setCancellingJobId] = useState("");
   const [cancellingImageJobs, setCancellingImageJobs] = useState(false);
   const [deletingCancelledJobs, setDeletingCancelledJobs] = useState(false);
+  const [bulkDeletingAllImages, setBulkDeletingAllImages] = useState(false);
   const [downloadingJobs, setDownloadingJobs] = useState(false);
   const [retryingJobId, setRetryingJobId] = useState("");
   const [recoveringFlowImageId, setRecoveringFlowImageId] = useState("");
@@ -779,7 +780,7 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
     .filter((until) => until > 0));
   const flowEnabledAccountCount = providerAccounts.filter((account) => account?.flow_enabled === true).length;
   const flowAccountCount = providerAccounts.filter((account) => (
-    account?.flow_enabled === true && account?.flow_login_ok === true
+    account?.flow_enabled === true && account?.flow_login_ok === true && account?.flow_image_enabled !== false
   )).length;
   const selectedProviderLabel = isFlowImage ? "Google Flow" : "Muse.ai";
   const selectedProviderAccountCount = isFlowImage ? flowAccountCount : museAccountCount;
@@ -863,7 +864,58 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
     && deletableIds.every((id) => selectedJobIds.includes(id));
   const historyActionsBusy = deletingJobs || deletingFailedJobs || Boolean(deletingJobId)
     || downloadingJobs || Boolean(retryingJobId) || Boolean(recoveringFlowImageId) || Boolean(loadingSimilarJobId)
-    || Boolean(cancellingJobId) || cancellingImageJobs || deletingCancelledJobs;
+    || Boolean(cancellingJobId) || cancellingImageJobs || deletingCancelledJobs || bulkDeletingAllImages;
+  const bulkDeletableTotal = !historyOnly && mediaType === "image"
+    ? (historyStatusFilter === "active"
+      ? 0
+      : historyStatusFilter !== "all"
+        ? Math.max(0, Number(imageHistoryTotal) || 0)
+        : Math.max(0, (Number(imageHistoryTotal) || 0) - (Number(imageHistoryActiveTotal ?? visibleActiveCount) || 0)))
+    : 0;
+
+  async function bulkDeleteAllImages() {
+    if (historyOnly || mediaType !== "image" || historyActionsBusy || bulkDeletableTotal <= 0) return;
+    const scopeText = imageHistoryFiltersActive
+      ? `${bulkDeletableTotal} ảnh đã kết thúc khớp bộ lọc hiện tại (trên tất cả các trang)`
+      : `TOÀN BỘ ${bulkDeletableTotal} ảnh đã kết thúc trên tất cả các trang`;
+    if (!window.confirm(
+      `Xoá vĩnh viễn ${scopeText}?\n\nCác job đang chờ/đang chạy, video và job chưa quyết toán credit sẽ được giữ nguyên. Tệp ảnh kết quả trên Gateway cũng sẽ bị xoá.`
+    )) return;
+    setBulkDeletingAllImages(true);
+    setError("");
+    setNotice("Đang xoá hàng loạt ảnh...");
+    try {
+      const response = await fetch("/api/image-history/bulk-delete", {
+        method: "POST",
+        cache: "no-store",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: historyProviderFilter,
+          status: historyStatusFilter === "active" ? "all" : historyStatusFilter,
+          search: debouncedHistorySearch,
+          owner_id: isAdmin ? ownerFilter : "all",
+        }),
+        signal: AbortSignal.timeout(125000),
+      });
+      const payload = await readJson(response);
+      const totalDeleted = Number(payload.total_deleted || 0);
+      const filesDeleted = Number(payload.files_deleted || 0);
+      const fileErrors = Number(payload.file_errors || 0);
+      setSelection({ mediaType: "image", ids: [] });
+      setImageHistoryPage(0);
+      setNotice(
+        `Đã xoá hàng loạt ${totalDeleted} ảnh${filesDeleted ? ` và ${filesDeleted} tệp kết quả` : ""}.`
+        + (fileErrors ? ` (${fileErrors} tệp không xoá được)` : "")
+      );
+      void loadJobs({ quiet: true });
+    } catch (bulkError) {
+      setNotice("");
+      setError(bulkError?.message || "Không thể xoá hàng loạt ảnh.");
+      void loadJobs({ quiet: true });
+    } finally {
+      setBulkDeletingAllImages(false);
+    }
+  }
 
   async function deleteSelectedCancelledImages() {
     if (!selectedCancelledIds.length || historyActionsBusy) return;
@@ -2281,6 +2333,7 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
           </div>
           <div className="muse-history-summary">
             {!historyLoaded ? <span className="muse-count-pill">{historyLoadError ? "Chưa tải được" : "Đang tải..."}</span> : mediaType === "image" ? <span className="muse-count-pill">{imageHistoryTotal} {imageHistoryLegacy ? "ảnh gần nhất" : "ảnh"}</span> : <span className="muse-count-pill">{mediaJobs.length} / 200 gần nhất</span>}
+            {mediaType === "image" && !historyOnly ? <span className="muse-count-pill">Tự xoá sau 3 ngày</span> : null}
             {historyLoaded && (historyOnly ? <span className="muse-count-pill">{activeMediaCount} đang chạy</span> : mediaType === "image" ? <span className="muse-count-pill">{imageHistoryActiveTotal ?? visibleActiveCount} đang chạy</span> : null)}
           </div>
         </div>
@@ -2367,6 +2420,22 @@ export default function MuseBatchStudio({ adminKey, isAdmin = false, mediaType =
             </div>
           ) : null}
           <div className="muse-history-actions" aria-label="Thao tác lịch sử ảnh">
+            {!historyOnly && mediaType === "image" && bulkDeletableTotal > 0 ? (
+              <button
+                className="button button-danger"
+                type="button"
+                onClick={() => void bulkDeleteAllImages()}
+                disabled={historyActionsBusy || !historyLoaded}
+                title="Xoá hàng loạt tất cả ảnh đã kết thúc khớp bộ lọc hiện tại trên mọi trang (giữ nguyên job đang chạy)"
+              >
+                {bulkDeletingAllImages ? <LoaderCircle size={13} className="spin" /> : <Trash2 size={13} />}
+                {bulkDeletingAllImages
+                  ? "Đang xoá hàng loạt..."
+                  : imageHistoryFiltersActive
+                    ? `Xoá tất cả kết quả lọc (${bulkDeletableTotal})`
+                    : `Xoá hàng loạt tất cả (${bulkDeletableTotal})`}
+              </button>
+            ) : null}
             {isAdmin && !historyOnly && mediaType === "image" ? (
               <button className="button button-danger" type="button" onClick={() => void cancelImageJobsOnPage()}
                 disabled={historyActionsBusy || !historyLoaded || visibleActiveCount === 0}

@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -25,24 +27,50 @@ def _status_filter_clause(status: str | None) -> tuple[str | None, list[str]]:
 class FlowBatchStore:
     ACTIVE_STATUSES = ("queued", "submitting", "processing", "downloading")
     MAX_CREDIT_PROFILE_SWITCHES = 10
+    MAX_PRE_SUBMIT_PROFILE_SWITCHES = 3
+
+    _COMPACT_RECENT_COLUMNS = (
+        "id, batch_id, account, account_email, owner_id, owner_email, "
+        "substr(prompt, 1, 260) AS prompt, model, media_type, ratio, duration, "
+        "resolution, download_resolution, project_id, "
+        "reference_images, '[]' AS reference_image_names, reference_mode, "
+        "status, submission_state, '[]' AS poll_before_sources, "
+        "'[]' AS poll_before_video_cards, result_url, error, failure_code, "
+        "credit_retry_count, credit_tried_accounts, profile_retry_count, "
+        "generation_retry_count, profile_tried_accounts, "
+        "billing_reservation_id, billing_job_id, billing_quantity, "
+        "billing_chargeable, billing_status, "
+        "created_at, started_at, finished_at, updated_at"
+    )
 
     def __init__(self, database_path: str | Path):
         self.database_path = str(database_path)
+        self._lock = threading.RLock()
+        Path(self.database_path).expanduser().parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(
+            self.database_path, timeout=30, check_same_thread=False
+        )
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA busy_timeout=30000")
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA temp_store=MEMORY")
+        self._conn.execute("PRAGMA cache_size=-16000")
         self._initialize()
 
+    @contextmanager
     def _connect(self):
-        connection = sqlite3.connect(self.database_path, timeout=30)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout=30000")
-        connection.execute("PRAGMA synchronous=NORMAL")
-        connection.execute("PRAGMA temp_store=MEMORY")
-        connection.execute("PRAGMA cache_size=-16000")
-        return connection
+        with self._lock, self._conn:
+            yield self._conn
+
+    def close(self):
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
 
     def _initialize(self):
-        Path(self.database_path).expanduser().parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as connection:
-            connection.execute("PRAGMA journal_mode=WAL")
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS flow_image_jobs (
@@ -73,6 +101,7 @@ class FlowBatchStore:
                     credit_retry_count INTEGER NOT NULL DEFAULT 0,
                     credit_tried_accounts TEXT NOT NULL DEFAULT '[]',
                     profile_retry_count INTEGER NOT NULL DEFAULT 0,
+                    generation_retry_count INTEGER NOT NULL DEFAULT 0,
                     profile_tried_accounts TEXT NOT NULL DEFAULT '[]',
                     billing_reservation_id TEXT NOT NULL DEFAULT '',
                     billing_job_id TEXT NOT NULL DEFAULT '',
@@ -102,6 +131,7 @@ class FlowBatchStore:
                 ("credit_retry_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("credit_tried_accounts", "TEXT NOT NULL DEFAULT '[]'"),
                 ("profile_retry_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("generation_retry_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("profile_tried_accounts", "TEXT NOT NULL DEFAULT '[]'"),
                 ("billing_reservation_id", "TEXT NOT NULL DEFAULT ''"),
                 ("billing_job_id", "TEXT NOT NULL DEFAULT ''"),
@@ -225,7 +255,8 @@ class FlowBatchStore:
             "account", "account_email", "project_id", "status", "submission_state",
             "poll_before_sources", "poll_before_video_cards", "result_url",
             "download_resolution", "error", "failure_code", "credit_retry_count",
-            "credit_tried_accounts", "profile_retry_count", "profile_tried_accounts",
+            "credit_tried_accounts", "profile_retry_count", "generation_retry_count",
+            "profile_tried_accounts",
             "billing_status", "started_at", "finished_at", "updated_at"
         }
         updates = {}
@@ -359,7 +390,8 @@ class FlowBatchStore:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 "SELECT status, account, media_type, result_url, credit_retry_count, "
-                "credit_tried_accounts, profile_retry_count, profile_tried_accounts "
+                "credit_tried_accounts, profile_retry_count, generation_retry_count, "
+                "profile_tried_accounts "
                 "FROM flow_image_jobs WHERE id=?",
                 (str(task_id),),
             ).fetchone()
@@ -374,7 +406,7 @@ class FlowBatchStore:
             if max(
                 0,
                 int(row["credit_retry_count"] or 0),
-                int(row["profile_retry_count"] or 0),
+                int(row["generation_retry_count"] or 0),
             ) >= 1:
                 return False
             tried_values = []
@@ -397,10 +429,12 @@ class FlowBatchStore:
                 "UPDATE flow_image_jobs SET status='queued', account=?, account_email=?, "
                 "project_id='', submission_state='queued', poll_before_sources='[]', "
                 "poll_before_video_cards='[]', result_url='', error=?, failure_code='', "
-                "profile_retry_count=1, profile_tried_accounts=?, started_at=NULL, "
+                "generation_retry_count=generation_retry_count+1, "
+                "profile_retry_count=profile_retry_count+1, "
+                "profile_tried_accounts=?, started_at=NULL, "
                 "finished_at=NULL, updated_at=? "
                 "WHERE id=? AND account=? AND status IN ('submitting', 'processing') "
-                "AND result_url='' AND credit_retry_count=0 AND profile_retry_count=0",
+                "AND result_url='' AND credit_retry_count=0 AND generation_retry_count=0",
                 (
                     next_account,
                     next_email,
@@ -430,6 +464,87 @@ class FlowBatchStore:
             error_message,
             media_type="video",
         )
+
+    def retry_after_pre_submit_error(
+        self,
+        task_id: str,
+        expected_account: str,
+        next_account: str,
+        next_email: str,
+        error_message: str,
+        *,
+        max_retries: int | None = None,
+    ) -> bool:
+        """Move a Flow job that failed before send-click to an untried profile."""
+        expected_account = str(expected_account or "").strip()
+        next_account = str(next_account or "").strip()
+        next_email = str(next_email or "").strip()
+        if not expected_account or not next_account or next_account == expected_account or not next_email:
+            return False
+        limit = (
+            self.MAX_PRE_SUBMIT_PROFILE_SWITCHES
+            if max_retries is None
+            else max(1, int(max_retries))
+        )
+        now = time.time()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT status, account, result_url, submission_state, credit_retry_count, "
+                "credit_tried_accounts, profile_retry_count, profile_tried_accounts "
+                "FROM flow_image_jobs WHERE id=?",
+                (str(task_id),),
+            ).fetchone()
+            if (
+                not row
+                or str(row["account"] or "") != expected_account
+                or str(row["status"] or "") not in {"queued", "submitting"}
+                or str(row["submission_state"] or "queued").strip().lower() not in {"queued", "submitting"}
+                or str(row["result_url"] or "")
+            ):
+                return False
+            profile_retry_count = max(0, int(row["profile_retry_count"] or 0))
+            if profile_retry_count >= limit:
+                return False
+            tried_values = []
+            for key in ("profile_tried_accounts", "credit_tried_accounts"):
+                try:
+                    decoded = json.loads(row[key] or "[]")
+                except (TypeError, json.JSONDecodeError):
+                    decoded = []
+                if isinstance(decoded, list):
+                    tried_values.extend(decoded)
+            tried = list(dict.fromkeys(
+                str(value).strip()
+                for value in [*tried_values, expected_account]
+                if str(value).strip()
+            ))
+            if next_account in tried:
+                return False
+            tried.append(next_account)
+            next_retry_count = profile_retry_count + 1
+            cursor = connection.execute(
+                "UPDATE flow_image_jobs SET status='queued', account=?, account_email=?, "
+                "project_id='', submission_state='queued', poll_before_sources='[]', "
+                "poll_before_video_cards='[]', result_url='', error=?, failure_code='', "
+                "profile_retry_count=?, profile_tried_accounts=?, "
+                "started_at=NULL, finished_at=NULL, updated_at=? "
+                "WHERE id=? AND account=? AND status IN ('queued', 'submitting') "
+                "AND submission_state IN ('queued', 'submitting') "
+                "AND result_url='' AND profile_retry_count=?",
+                (
+                    next_account,
+                    next_email,
+                    str(error_message or "Google Flow lỗi trước khi gửi prompt; đang thử profile Flow khác.")[:500],
+                    next_retry_count,
+                    json.dumps(tried, ensure_ascii=False),
+                    now,
+                    str(task_id),
+                    expected_account,
+                    profile_retry_count,
+                ),
+            )
+            return int(cursor.rowcount or 0) == 1
 
     def reassign_queued(self, task_id: str, from_account: str, to_account: str, to_email: str, error_message: str = "") -> bool:
         """Move an unsent job away from a profile whose Flow pool was disabled."""
@@ -517,6 +632,77 @@ class FlowBatchStore:
             connection.execute("BEGIN IMMEDIATE")
             rows = connection.execute(f"SELECT * FROM flow_image_jobs WHERE {where}", params).fetchall()
             connection.execute(f"DELETE FROM flow_image_jobs WHERE {where}", params)
+            return [self._decode_references(self._dict(row)) for row in rows]
+
+    def delete_expired_images(self, cutoff_timestamp: float, limit: int = 500) -> list[dict]:
+        """Remove up to ``limit`` terminal Flow image rows older than ``cutoff_timestamp``."""
+        batch_limit = max(1, int(limit))
+        cutoff = float(cutoff_timestamp)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                "SELECT * FROM flow_image_jobs "
+                "WHERE media_type='image' "
+                "AND status IN ('completed', 'failed', 'cancelled') "
+                "AND COALESCE(finished_at, created_at) < ? "
+                "AND (COALESCE(billing_reservation_id, '')='' OR billing_status IN ('committed', 'released')) "
+                "ORDER BY COALESCE(finished_at, created_at) ASC, id ASC "
+                "LIMIT ?",
+                (cutoff, batch_limit),
+            ).fetchall()
+            if rows:
+                ids = [row["id"] for row in rows]
+                placeholders = ",".join("?" for _ in ids)
+                connection.execute(f"DELETE FROM flow_image_jobs WHERE id IN ({placeholders})", ids)
+            return [self._decode_references(self._dict(row)) for row in rows]
+
+    def delete_matching_images(
+        self,
+        *,
+        owner_id: str | None = None,
+        status: str = "all",
+        search: str = "",
+        limit: int = 500,
+    ) -> list[dict]:
+        """Remove up to ``limit`` terminal Flow image rows matching the given filters."""
+        batch_limit = max(1, int(limit))
+        normalized_status = str(status or "all").strip().lower()
+        normalized_search = str(search or "").strip()[:200]
+        where = (
+            "media_type='image' "
+            "AND (COALESCE(billing_reservation_id, '')='' OR billing_status IN ('committed', 'released'))"
+        )
+        params: list[object] = []
+        if normalized_status in {"completed", "failed", "cancelled"}:
+            where += " AND status=?"
+            params.append(normalized_status)
+        else:
+            where += " AND status IN ('completed', 'failed', 'cancelled')"
+        if owner_id == "unassigned":
+            where += " AND COALESCE(owner_id, '')=''"
+        elif owner_id:
+            where += " AND owner_id=?"
+            params.append(owner_id)
+        if normalized_search:
+            like_pattern = f"%{normalized_search}%"
+            where += (
+                " AND (LOWER(COALESCE(id, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(prompt, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(account_email, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(account, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(model, '')) LIKE LOWER(?))"
+            )
+            params.extend([like_pattern] * 5)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                f"SELECT * FROM flow_image_jobs WHERE {where} ORDER BY created_at ASC, id ASC LIMIT ?",
+                [*params, batch_limit],
+            ).fetchall()
+            if rows:
+                ids = [row["id"] for row in rows]
+                placeholders = ",".join("?" for _ in ids)
+                connection.execute(f"DELETE FROM flow_image_jobs WHERE id IN ({placeholders})", ids)
             return [self._decode_references(self._dict(row)) for row in rows]
 
     def get_profile_project(self, account: str) -> str:
@@ -607,6 +793,10 @@ class FlowBatchStore:
             item["profile_retry_count"] = max(0, int(item.get("profile_retry_count") or 0))
         except (TypeError, ValueError):
             item["profile_retry_count"] = 0
+        try:
+            item["generation_retry_count"] = max(0, int(item.get("generation_retry_count") or 0))
+        except (TypeError, ValueError):
+            item["generation_retry_count"] = 0
         return item
 
     def batch(self, batch_id: str):
@@ -627,6 +817,8 @@ class FlowBatchStore:
         status: str | None = None,
         created_after: float | None = None,
         created_before: float | None = None,
+        search: str | None = None,
+        compact: bool = False,
     ):
         bounded = min(max(int(limit or 100), 1), 500)
         page_offset = max(0, int(offset or 0))
@@ -648,10 +840,22 @@ class FlowBatchStore:
         if created_before is not None:
             conditions.append("created_at < ?")
             params.append(float(created_before))
+        normalized_search = str(search or "").strip()[:200]
+        if normalized_search:
+            like_pattern = f"%{normalized_search}%"
+            conditions.append(
+                "(LOWER(COALESCE(id, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(prompt, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(account_email, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(account, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(model, '')) LIKE LOWER(?))"
+            )
+            params.extend([like_pattern] * 5)
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
+        select_cols = self._COMPACT_RECENT_COLUMNS if compact else "*"
         with self._connect() as connection:
             rows = connection.execute(
-                f"SELECT * FROM flow_image_jobs{where} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?",
+                f"SELECT {select_cols} FROM flow_image_jobs{where} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?",
                 (*params, bounded, page_offset),
             ).fetchall()
         return [self._decode_references(self._dict(row)) for row in rows]
@@ -664,6 +868,7 @@ class FlowBatchStore:
         status: str | None = None,
         created_after: float | None = None,
         created_before: float | None = None,
+        search: str | None = None,
     ) -> int:
         conditions = []
         params: list[object] = []
@@ -683,6 +888,17 @@ class FlowBatchStore:
         if created_before is not None:
             conditions.append("created_at < ?")
             params.append(float(created_before))
+        normalized_search = str(search or "").strip()[:200]
+        if normalized_search:
+            like_pattern = f"%{normalized_search}%"
+            conditions.append(
+                "(LOWER(COALESCE(id, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(prompt, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(account_email, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(account, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(model, '')) LIKE LOWER(?))"
+            )
+            params.extend([like_pattern] * 5)
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
         with self._connect() as connection:
             row = connection.execute(
@@ -698,6 +914,7 @@ class FlowBatchStore:
         media_type: str | None = None,
         created_after: float | None = None,
         created_before: float | None = None,
+        search: str | None = None,
     ) -> dict[str, int]:
         conditions = []
         params: list[object] = []
@@ -713,6 +930,17 @@ class FlowBatchStore:
         if created_before is not None:
             conditions.append("created_at < ?")
             params.append(float(created_before))
+        normalized_search = str(search or "").strip()[:200]
+        if normalized_search:
+            like_pattern = f"%{normalized_search}%"
+            conditions.append(
+                "(LOWER(COALESCE(id, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(prompt, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(account_email, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(account, '')) LIKE LOWER(?)"
+                " OR LOWER(COALESCE(model, '')) LIKE LOWER(?))"
+            )
+            params.extend([like_pattern] * 5)
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
         counts = {
             "total": 0,

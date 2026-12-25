@@ -35,7 +35,6 @@ import {
   Menu,
   Minus,
   Network,
-  Play,
   Plus,
   PowerOff,
   RefreshCw,
@@ -69,6 +68,16 @@ import {
   CLIENT_MAX_RAW_INPUT_BYTES,
   compressReferenceImageFiles,
 } from "@/lib/client-reference-image-compression";
+
+function sameJsonValue(a, b) {
+  if (a === b) return true;
+  if (a == null || b == null || typeof a !== typeof b) return false;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
+}
 
 const NAV_ITEMS = [
   { id: "overview", slug: "tong-quan", label: "Tổng quan", icon: LayoutDashboard },
@@ -112,22 +121,6 @@ const SERVICE_FALLBACKS = [
     publicUrl: "https://maivideo.top",
     status: "unknown",
     accent: "mint"
-  },
-  {
-    id: "htmlvideo",
-    label: "HTMLVideo",
-    description: "Pipeline script → scene → render",
-    publicUrl: "https://html.maivideo.top",
-    status: "unknown",
-    accent: "violet"
-  },
-  {
-    id: "facebook",
-    label: "FB Publisher",
-    description: "Lịch đăng và quản lý Page",
-    publicUrl: "https://fb.maivideo.top",
-    status: "unknown",
-    accent: "orange"
   }
 ];
 
@@ -154,7 +147,7 @@ const FLOW_VIDEO_MODEL_LABELS = {
   "flow-omni-1.2-flash": "Omni 1.2 Flash",
 };
 // Keep the prompt cap consistent across the browser, API, and Gateway.
-const MAX_PROMPT_CHARS = 12000;
+const MAX_PROMPT_CHARS = 20000;
 const QUEUE_PAGE_SIZE = 100;
 const ACCOUNTS_PAGE_SIZE = 50;
 const QUEUE_METADATA_CHECK_LIMIT = 25;
@@ -1425,6 +1418,7 @@ export default function StudioShell() {
   const [queueLoadingMore, setQueueLoadingMore] = useState(false);
   const [queueSelectingAll, setQueueSelectingAll] = useState(false);
   const museQueueLoadedCountRef = useRef(0);
+  const museQueueRequestIdRef = useRef(0);
   const flowVideoLoadedCountRef = useRef(0);
   const museQueueJobsRef = useRef([]);
   const flowVideoJobsRef = useRef([]);
@@ -1432,6 +1426,14 @@ export default function StudioShell() {
   const [museQueueError, setMuseQueueError] = useState("");
   const [museDetailsJob, setMuseDetailsJob] = useState(null);
   const [queueSearch, setQueueSearch] = useState("");
+  const [debouncedQueueSearch, setDebouncedQueueSearch] = useState("");
+  useEffect(() => {
+    const trimmed = queueSearch.trim();
+    const timer = window.setTimeout(() => {
+      setDebouncedQueueSearch(trimmed);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [queueSearch]);
   const [queueDateStart, setQueueDateStart] = useState("");
   const [queueDateEnd, setQueueDateEnd] = useState("");
   const [queuePage, setQueuePage] = useState(1);
@@ -1441,6 +1443,15 @@ export default function StudioShell() {
   const [jobsCancelling, setJobsCancelling] = useState(false);
   const [loadingComposerJobIds, setLoadingComposerJobIds] = useState([]);
   const [jobInfo, setJobInfo] = useState(null);
+  const [queueVideoPreviewJob, setQueueVideoPreviewJob] = useState(null);
+  useEffect(() => {
+    if (!queueVideoPreviewJob) return undefined;
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape") setQueueVideoPreviewJob(null);
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [queueVideoPreviewJob]);
   const [queueChatOpeningKey, setQueueChatOpeningKey] = useState("");
   const [copiedQueueChatKey, setCopiedQueueChatKey] = useState("");
   const [queueChatFeedback, setQueueChatFeedback] = useState(null);
@@ -1679,11 +1690,12 @@ export default function StudioShell() {
       ? (flowVideoLoaded && !flowVideoError)
       : queueSource === "dola"
         ? queueDataReady
-        : (queueDataReady || museQueueLoaded || flowVideoLoaded);
+        : (queueDataReady && museQueueLoaded && flowVideoLoaded);
   const hasMoreMuseFromServer = (queueSource === "all" || queueSource === "muse") && museQueueMeta.hasMore;
   const hasMoreFlowFromServer = (queueSource === "all" || queueSource === "flow") && flowVideoMeta.hasMore;
   const hasMoreFromServer = hasMoreMuseFromServer || hasMoreFlowFromServer;
-  const hasQueueClientFilter = Boolean(queueSearch.trim());
+  const hasQueueClientFilter = (queueSource === "dola" && Boolean(queueSearch.trim()))
+    || (queueSearch.trim() !== debouncedQueueSearch);
   const counts = useMemo(() => {
     if (!queueStatsReady) {
       return { total: "—", queued: "—", submitting: "—", processing: "—", completed: "—", failed: "—", cancelled: "—", active: "—" };
@@ -1880,9 +1892,11 @@ export default function StudioShell() {
     return loginUrl.toString();
   }, []);
 
-  const loadMaiVideoSession = useCallback(async () => {
+  const loadMaiVideoSession = useCallback(async ({ silent = false } = {}) => {
     const requestId = ++maivideoSessionRequestIdRef.current;
-    setMaivideoSession((current) => ({ ...current, loading: true, error: "" }));
+    if (!silent) {
+      setMaivideoSession((current) => ({ ...current, loading: true, error: "" }));
+    }
     try {
       const headers = {};
       const token = readMaiVideoAuthToken();
@@ -1896,27 +1910,42 @@ export default function StudioShell() {
         sessionError.status = response.status;
         throw sessionError;
       }
+      const nextAuthenticated = Boolean(payload.authenticated && payload.user);
+      const nextUser = payload.user || null;
+      const nextError = payload.error || "";
       setMaivideoSession((current) => {
         if (requestId !== maivideoSessionRequestIdRef.current) return current;
+        if (
+          current.loading === false
+          && current.authenticated === nextAuthenticated
+          && current.error === nextError
+          && sameJsonValue(current.user || null, nextUser)
+        ) {
+          return current;
+        }
         return {
           loading: false,
-          authenticated: Boolean(payload.authenticated && payload.user),
-          user: payload.user || null,
-          error: payload.error || ""
+          authenticated: nextAuthenticated,
+          user: nextUser,
+          error: nextError
         };
       });
     } catch (sessionError) {
+      const nextError = sessionError?.message || "Không kiểm tra được phiên MaiVideo";
       setMaivideoSession((current) => {
         if (requestId !== maivideoSessionRequestIdRef.current) return current;
         const status = Number(sessionError?.status || 0);
         const transient = !status || status >= 500;
+        if (silent && transient && current.loading === false && current.error === nextError) {
+          return current;
+        }
         return {
           loading: false,
           // A health check failure must not turn a valid account into a
           // logout. Only an explicit 401 response is allowed to clear it.
           authenticated: transient ? current.authenticated : false,
           user: transient ? current.user : null,
-          error: sessionError?.message || "Không kiểm tra được phiên MaiVideo"
+          error: nextError
         };
       });
     }
@@ -1970,7 +1999,9 @@ export default function StudioShell() {
       if (!response.ok || !Array.isArray(payload.services)) {
         throw new Error(payload.error || "Không đọc được trạng thái dịch vụ");
       }
-      setServices(payload.services);
+      setServices((current) => (
+        sameJsonValue(current, payload.services) ? current : payload.services
+      ));
     } catch {
       setServices((current) => current.map((service) => ({
         ...service,
@@ -2442,67 +2473,121 @@ export default function StudioShell() {
       const id = String(item?.id || "");
       if (id) byId.set(id, item);
     }
-    return Array.from(byId.values()).sort((a, b) => {
+    const merged = Array.from(byId.values()).sort((a, b) => {
       const ta = Number(a?.created_at || 0) || (Date.parse(a?.submittedAt || a?.createdAt || 0) / 1000) || 0;
       const tb = Number(b?.created_at || 0) || (Date.parse(b?.submittedAt || b?.createdAt || 0) / 1000) || 0;
       return tb - ta;
+    });
+    if (
+      Array.isArray(existing)
+      && existing.length === merged.length
+      && merged.every((item, index) => {
+        const a = existing[index];
+        return a === item || (
+          a
+          && item
+          && String(a.id || "") === String(item.id || "")
+          && String(a.status || "") === String(item.status || "")
+          && String(a.error || "") === String(item.error || "")
+          && String(a.result_url || "") === String(item.result_url || "")
+          && String(a.video_url || "") === String(item.video_url || "")
+          && String(a.finished_at || "") === String(item.finished_at || "")
+          && String(a.updated_at || "") === String(item.updated_at || "")
+          && String(a.account || "") === String(item.account || "")
+          && String(a.account_email || "") === String(item.account_email || "")
+          && String(a.conversation_url || "") === String(item.conversation_url || "")
+          && Number(a.retry_count || 0) === Number(item.retry_count || 0)
+        );
+      })
+    ) {
+      return existing;
+    }
+    return merged;
+  }, []);
+
+  const sameProviderJobList = useCallback((existing, incoming) => {
+    if (!Array.isArray(existing) || !Array.isArray(incoming)) return false;
+    if (existing.length !== incoming.length) return false;
+    return incoming.every((item, index) => {
+      const a = existing[index];
+      return a === item || (
+        a
+        && item
+        && String(a.id || "") === String(item.id || "")
+        && String(a.status || "") === String(item.status || "")
+        && String(a.error || "") === String(item.error || "")
+        && String(a.result_url || "") === String(item.result_url || "")
+        && String(a.video_url || "") === String(item.video_url || "")
+        && String(a.finished_at || "") === String(item.finished_at || "")
+        && String(a.updated_at || "") === String(item.updated_at || "")
+        && String(a.account || "") === String(item.account || "")
+        && String(a.account_email || "") === String(item.account_email || "")
+        && String(a.conversation_url || "") === String(item.conversation_url || "")
+        && Number(a.retry_count || 0) === Number(item.retry_count || 0)
+      );
     });
   }, []);
 
   const refreshMuseQueue = useCallback(async ({ force = false, reset = false, isLive = () => true } = {}) => {
     if (activeView !== "queue") return;
     if (maivideoSession.loading || !maivideoSession.authenticated) return;
+    if (queueSource === "flow" || queueSource === "dola") {
+      if (isLive()) {
+        setMuseQueueLoaded(true);
+        setMuseQueueError("");
+      }
+      return;
+    }
     if (!force && document.visibilityState !== "visible") return;
+    const requestId = ++museQueueRequestIdRef.current;
     try {
       const params = new URLSearchParams({ limit: "200", offset: "0", media_type: "video", compact: "1" });
       if (queueFilter !== "all") params.set("status", queueFilter);
       if (queueDateStart) params.set("date_from", queueDateStart);
       if (queueDateEnd) params.set("date_to", queueDateEnd);
+      if (debouncedQueueSearch) params.set("search", debouncedQueueSearch);
       if (currentUserIsAdmin && queueOwnerFilter !== "all") {
-        const owner = queueOwnerFilter === "me" ? queueCurrentOwnerId : queueOwnerFilter;
-        if (!owner) {
-          if (isLive()) {
-            setMuseQueueJobs([]);
-            setMuseQueueMeta({ total: 0, hasMore: false, statusCounts: null });
-            setMuseQueueLoaded(true);
-            setMuseQueueError("");
-          }
-          return;
-        }
-        params.set("owner_id", owner);
+        params.set("owner_id", queueOwnerFilter);
       }
       const headers = mediaHeaders();
       if (accountAdminKey.trim()) headers["X-Gateway-Admin-Key"] = accountAdminKey.trim();
-      const response = await fetch(`/api/muse/jobs?${params}`, { cache: "no-store", headers });
+      const response = await fetch(`/api/muse/jobs?${params}`, {
+        cache: "no-store",
+        headers,
+        signal: AbortSignal.timeout(15000),
+      });
       const payload = await readJsonResponse(response, "Không tải được hàng đợi Muse");
       if (!response.ok) throw new Error(payload.error || "Không tải được hàng đợi Muse");
-      if (isLive()) {
-        const incoming = Array.isArray(payload.jobs) ? payload.jobs : [];
-        setMuseQueueJobs((current) => reset ? incoming : mergeProviderJobs(current, incoming));
-        const serverTotal = Number.isFinite(Number(payload.total)) ? Number(payload.total) : incoming.length;
-        const loadedAfter = reset ? incoming.length : Math.max(museQueueLoadedCountRef.current, incoming.length);
-        const hasMore = typeof payload.has_more === "boolean"
-          ? (loadedAfter < serverTotal && (payload.has_more || loadedAfter < serverTotal))
-          : loadedAfter < serverTotal;
-        setMuseQueueMeta({
-          total: serverTotal,
-          hasMore,
-          statusCounts: payload.status_counts || null,
-        });
-        setMuseQueueLoaded(true);
-        setMuseQueueError("");
-      }
+      if (!isLive() || requestId !== museQueueRequestIdRef.current) return;
+      const incoming = Array.isArray(payload.jobs) ? payload.jobs : [];
+      const replaceList = reset || museQueueLoadedCountRef.current <= 200;
+      setMuseQueueJobs((current) => {
+        if (replaceList) return sameProviderJobList(current, incoming) ? current : incoming;
+        return mergeProviderJobs(current, incoming);
+      });
+      const serverTotal = Number.isFinite(Number(payload.total)) ? Number(payload.total) : incoming.length;
+      const loadedAfter = replaceList ? incoming.length : Math.max(museQueueLoadedCountRef.current, incoming.length);
+      const hasMore = typeof payload.has_more === "boolean"
+        ? (loadedAfter < serverTotal && (payload.has_more || loadedAfter < serverTotal))
+        : loadedAfter < serverTotal;
+      const nextMeta = {
+        total: serverTotal,
+        hasMore,
+        statusCounts: payload.status_counts || null,
+      };
+      setMuseQueueMeta((current) => (sameJsonValue(current, nextMeta) ? current : nextMeta));
+      setMuseQueueLoaded(true);
+      setMuseQueueError("");
     } catch (error) {
-      if (isLive()) {
-        if (reset) {
-          setMuseQueueJobs([]);
-          setMuseQueueMeta({ total: 0, hasMore: false, statusCounts: null });
-        }
-        setMuseQueueLoaded(true);
-        setMuseQueueError(error.message || "Không tải được hàng đợi Muse");
+      if (!isLive() || requestId !== museQueueRequestIdRef.current) return;
+      if (reset) {
+        setMuseQueueJobs([]);
+        setMuseQueueMeta({ total: 0, hasMore: false, statusCounts: null });
       }
+      setMuseQueueLoaded(true);
+      setMuseQueueError(error.message || "Không tải được hàng đợi Muse");
     }
-  }, [accountAdminKey, activeView, currentUserIsAdmin, maivideoSession.authenticated, maivideoSession.loading, mediaHeaders, mergeProviderJobs, queueCurrentOwnerId, queueDateEnd, queueDateStart, queueFilter, queueOwnerFilter]);
+  }, [accountAdminKey, activeView, currentUserIsAdmin, debouncedQueueSearch, maivideoSession.authenticated, maivideoSession.loading, mediaHeaders, mergeProviderJobs, queueDateEnd, queueDateStart, queueFilter, queueOwnerFilter, queueSource, sameProviderJobList]);
 
   useEffect(() => {
     if (activeView !== "queue") return undefined;
@@ -2532,10 +2617,15 @@ export default function StudioShell() {
     setFlowVideoMeta({ total: 0, hasMore: false, statusCounts: null });
     setFlowVideoLoaded(false);
     setFlowVideoError("");
-  }, [activeView, queueDateEnd, queueDateStart, queueFilter, queueOwnerFilter]);
+  }, [activeView, debouncedQueueSearch, queueDateEnd, queueDateStart, queueFilter, queueOwnerFilter, queueSource]);
 
   const flowOwnersFetchedRef = useRef("");
-  const loadFlowVideoJobs = useCallback(async (quiet = false) => {
+  const loadFlowVideoJobs = useCallback(async (quiet = false, reset = false) => {
+    if (activeView === "queue" && (queueSource === "muse" || queueSource === "dola")) {
+      setFlowVideoLoaded(true);
+      setFlowVideoError("");
+      return [];
+    }
     const requestId = ++flowVideoRequestIdRef.current;
     if (!quiet) { setFlowVideoLoading(true); setFlowVideoLoaded(false); }
     try {
@@ -2545,6 +2635,7 @@ export default function StudioShell() {
         if (queueFilter !== "all") params.set("status", queueFilter);
         if (queueDateStart) params.set("date_from", queueDateStart);
         if (queueDateEnd) params.set("date_to", queueDateEnd);
+        if (debouncedQueueSearch) params.set("search", debouncedQueueSearch);
       }
       if (activeView === "queue" && currentUserIsAdmin) {
         params.set("owner_id", queueOwnerFilter);
@@ -2558,31 +2649,40 @@ export default function StudioShell() {
       const response = await fetch(`/api/flow/videos/jobs?${params}`, {
         cache: "no-store",
         headers: mediaHeaders(),
+        signal: AbortSignal.timeout(15000),
       });
       const payload = await readJsonResponse(response, "Không tải được hàng đợi video Flow");
       if (!response.ok) throw new Error(payload.error || "Không tải được hàng đợi video Flow");
       if (requestId !== flowVideoRequestIdRef.current) return [];
       const incoming = Array.isArray(payload.jobs) ? payload.jobs : [];
-      setFlowVideoJobs((current) => (!quiet ? incoming : mergeProviderJobs(current, incoming)));
+      const replaceList = !quiet || reset || flowVideoLoadedCountRef.current <= 200;
+      setFlowVideoJobs((current) => {
+        if (replaceList) return sameProviderJobList(current, incoming) ? current : incoming;
+        return mergeProviderJobs(current, incoming);
+      });
       const serverTotal = Number.isFinite(Number(payload.total)) ? Number(payload.total) : incoming.length;
-      const loadedAfter = !quiet ? incoming.length : Math.max(flowVideoLoadedCountRef.current, incoming.length);
+      const loadedAfter = replaceList ? incoming.length : Math.max(flowVideoLoadedCountRef.current, incoming.length);
       const hasMore = typeof payload.has_more === "boolean"
         ? (loadedAfter < serverTotal && (payload.has_more || loadedAfter < serverTotal))
         : loadedAfter < serverTotal;
-      setFlowVideoMeta({
+      const nextMeta = {
         total: serverTotal,
         hasMore,
         statusCounts: payload.status_counts || null,
-      });
-      if (Array.isArray(payload.owners)) setFlowQueueOwners(payload.owners);
-      else if (!currentUserIsAdmin) setFlowQueueOwners([]);
+      };
+      setFlowVideoMeta((current) => (sameJsonValue(current, nextMeta) ? current : nextMeta));
+      if (Array.isArray(payload.owners)) {
+        setFlowQueueOwners((current) => (sameJsonValue(current, payload.owners) ? current : payload.owners));
+      } else if (!currentUserIsAdmin) {
+        setFlowQueueOwners((current) => (current.length === 0 ? current : []));
+      }
       setFlowVideoLoaded(true);
       setFlowVideoError("");
       return incoming;
     } catch (loadError) {
       if (requestId !== flowVideoRequestIdRef.current) return [];
       setFlowVideoLoaded(true);
-      if (!quiet) {
+      if (!quiet || reset) {
         setFlowVideoJobs([]);
         setFlowVideoMeta({ total: 0, hasMore: false, statusCounts: null });
         setFlowVideoError(loadError?.message || "Không tải được hàng đợi video Flow.");
@@ -2591,7 +2691,7 @@ export default function StudioShell() {
     } finally {
       if (!quiet && requestId === flowVideoRequestIdRef.current) setFlowVideoLoading(false);
     }
-  }, [activeView, currentUserIsAdmin, mediaHeaders, mergeProviderJobs, queueDateEnd, queueDateStart, queueFilter, queueOwnerFilter]);
+  }, [activeView, currentUserIsAdmin, debouncedQueueSearch, mediaHeaders, mergeProviderJobs, queueDateEnd, queueDateStart, queueFilter, queueOwnerFilter, queueSource, sameProviderJobList]);
 
   const loadMoreQueueJobs = useCallback(async () => {
     if (queueLoadingMore || !hasMoreFromServer) return false;
@@ -2611,9 +2711,9 @@ export default function StudioShell() {
         if (queueFilter !== "all") params.set("status", queueFilter);
         if (queueDateStart) params.set("date_from", queueDateStart);
         if (queueDateEnd) params.set("date_to", queueDateEnd);
+        if (debouncedQueueSearch) params.set("search", debouncedQueueSearch);
         if (currentUserIsAdmin && queueOwnerFilter !== "all") {
-          const owner = queueOwnerFilter === "me" ? queueCurrentOwnerId : queueOwnerFilter;
-          if (owner) params.set("owner_id", owner);
+          params.set("owner_id", queueOwnerFilter);
         }
         tasks.push((async () => {
           const response = await fetch(`/api/muse/jobs?${params}`, { cache: "no-store", headers });
@@ -2641,6 +2741,7 @@ export default function StudioShell() {
         if (queueFilter !== "all") params.set("status", queueFilter);
         if (queueDateStart) params.set("date_from", queueDateStart);
         if (queueDateEnd) params.set("date_to", queueDateEnd);
+        if (debouncedQueueSearch) params.set("search", debouncedQueueSearch);
         if (currentUserIsAdmin) params.set("owner_id", queueOwnerFilter);
         tasks.push((async () => {
           const response = await fetch(`/api/flow/videos/jobs?${params}`, { cache: "no-store", headers: mediaHeaders() });
@@ -2669,12 +2770,12 @@ export default function StudioShell() {
   }, [
     accountAdminKey,
     currentUserIsAdmin,
+    debouncedQueueSearch,
     hasMoreFlowFromServer,
     hasMoreFromServer,
     hasMoreMuseFromServer,
     mediaHeaders,
     mergeProviderJobs,
-    queueCurrentOwnerId,
     queueDateEnd,
     queueDateStart,
     queueFilter,
@@ -2706,10 +2807,9 @@ export default function StudioShell() {
           if (queueFilter !== "all") params.set("status", queueFilter);
           if (queueDateStart) params.set("date_from", queueDateStart);
           if (queueDateEnd) params.set("date_to", queueDateEnd);
+          if (debouncedQueueSearch) params.set("search", debouncedQueueSearch);
           if (currentUserIsAdmin && queueOwnerFilter !== "all") {
-            const owner = queueOwnerFilter === "me" ? queueCurrentOwnerId : queueOwnerFilter;
-            if (!owner) break;
-            params.set("owner_id", owner);
+            params.set("owner_id", queueOwnerFilter);
           }
           const response = await fetch(`/api/muse/jobs?${params}`, { cache: "no-store", headers });
           const payload = await readJsonResponse(response, "Không tải toàn bộ hàng đợi Muse");
@@ -2751,6 +2851,7 @@ export default function StudioShell() {
           if (queueFilter !== "all") params.set("status", queueFilter);
           if (queueDateStart) params.set("date_from", queueDateStart);
           if (queueDateEnd) params.set("date_to", queueDateEnd);
+          if (debouncedQueueSearch) params.set("search", debouncedQueueSearch);
           if (currentUserIsAdmin) params.set("owner_id", queueOwnerFilter);
           const response = await fetch(`/api/flow/videos/jobs?${params}`, { cache: "no-store", headers: mediaHeaders() });
           const payload = await readJsonResponse(response, "Không tải toàn bộ hàng đợi Flow");
@@ -2782,11 +2883,11 @@ export default function StudioShell() {
   }, [
     accountAdminKey,
     currentUserIsAdmin,
+    debouncedQueueSearch,
     hasMoreFlowFromServer,
     hasMoreMuseFromServer,
     mediaHeaders,
     mergeProviderJobs,
-    queueCurrentOwnerId,
     queueDateEnd,
     queueDateStart,
     queueFilter,
@@ -3174,7 +3275,7 @@ export default function StudioShell() {
   useEffect(() => {
     if (maivideoSession.loading || !maivideoSession.authenticated) return undefined;
     if (activeView !== "queue" && !(activeView === "batch" && videoProvider === "flow")) return undefined;
-    void loadFlowVideoJobs(true);
+    void loadFlowVideoJobs(true, activeView === "queue");
     const refreshTimer = window.setInterval(() => {
       if (document.visibilityState === "visible") void loadFlowVideoJobs(true);
     }, 10000);
@@ -3457,7 +3558,7 @@ export default function StudioShell() {
   useEffect(() => {
     loadMaiVideoSession();
     const refreshTimer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void loadMaiVideoSession();
+      if (document.visibilityState === "visible") void loadMaiVideoSession({ silent: true });
     }, 30000);
     return () => window.clearInterval(refreshTimer);
   }, [loadMaiVideoSession]);
@@ -4093,6 +4194,46 @@ export default function StudioShell() {
     }
   }
 
+  async function setAccountFlowImageEnabled(name, enabled) {
+    setAccountsFlowUpdating(true);
+    setAccountNotice("");
+    setAccountError("");
+    try {
+      await accountRequest("/api/accounts/" + encodeURIComponent(name), {
+        method: "PATCH",
+        body: JSON.stringify({ flow_image_enabled: enabled }),
+      });
+      setAccountNotice((enabled ? "Đã bật tạo ảnh Flow cho " : "Đã tắt tạo ảnh Flow cho ")
+        + (accounts.find((account) => account.name === name)?.email || name) + ".");
+      await loadAccounts();
+    } catch (flowError) {
+      setAccountError(flowError?.message || "Không thể cập nhật quyền tạo ảnh Flow cho profile.");
+      await loadAccounts();
+    } finally {
+      setAccountsFlowUpdating(false);
+    }
+  }
+
+  async function setAccountFlowVideoEnabled(name, enabled) {
+    setAccountsFlowUpdating(true);
+    setAccountNotice("");
+    setAccountError("");
+    try {
+      await accountRequest("/api/accounts/" + encodeURIComponent(name), {
+        method: "PATCH",
+        body: JSON.stringify({ flow_video_enabled: enabled }),
+      });
+      setAccountNotice((enabled ? "Đã bật tạo video Flow cho " : "Đã tắt tạo video Flow cho ")
+        + (accounts.find((account) => account.name === name)?.email || name) + ".");
+      await loadAccounts();
+    } catch (flowError) {
+      setAccountError(flowError?.message || "Không thể cập nhật quyền tạo video Flow cho profile.");
+      await loadAccounts();
+    } finally {
+      setAccountsFlowUpdating(false);
+    }
+  }
+
   async function setAccountMuseVideoEnabled(name, enabled) {
     setAccountsMuseUpdating(true);
     setAccountNotice("");
@@ -4628,7 +4769,7 @@ export default function StudioShell() {
       setPromptText(nextValue);
       setNotice(
         "Đã nạp prompt từ " + file.name
-        + (wasTruncated ? " · tổng prompt và mô tả màu vượt 12.000 ký tự nên phần dư đã tự động xoá" : "")
+        + (wasTruncated ? " · tổng prompt và mô tả màu vượt 20.000 ký tự nên phần dư đã tự động xoá" : "")
       );
       setError("");
     };
@@ -4643,7 +4784,7 @@ export default function StudioShell() {
     if (nextValue !== rawValue) {
       event.currentTarget.value = nextValue;
       promptTruncatedRef.current = true;
-      setNotice("Tổng prompt và mô tả màu vượt 12.000 ký tự; phần vượt đã tự động xoá.");
+      setNotice("Tổng prompt và mô tả màu vượt 20.000 ký tự; phần vượt đã tự động xoá.");
       setError("");
     }
     // The composer is intentionally uncontrolled while typing. Re-rendering
@@ -4682,7 +4823,7 @@ export default function StudioShell() {
     const available = Math.min(800, promptBudgetForColorDescription(currentPrompt));
     const nextValue = truncatePrompt(rawValue, available);
     if (nextValue !== rawValue) {
-      setNotice("Tổng prompt và mô tả màu vượt 12.000 ký tự; phần mô tả màu vượt đã tự động xoá.");
+      setNotice("Tổng prompt và mô tả màu vượt 20.000 ký tự; phần mô tả màu vượt đã tự động xoá.");
       setError("");
     }
     setCharacterColorDescription(nextValue);
@@ -4771,7 +4912,7 @@ export default function StudioShell() {
           "Đã xếp hàng " + (payload.summary?.accepted || incomingJobs.length) + " video Google Flow · Omni 1.2 Flash · "
           + flowVideoDuration + "s · 720p."
           + (shouldCreatePencilSketch ? " Đã xử lý " + combinedReferences.length + " ảnh tham chiếu thành ảnh chì." : "")
-          + (wasTruncated ? " Phần vượt 12.000 ký tự đã tự động xoá." : "")
+          + (wasTruncated ? " Phần vượt 20.000 ký tự đã tự động xoá." : "")
         );
         promptTruncatedRef.current = false;
         void loadFlowVideoJobs(true);
@@ -5651,7 +5792,7 @@ export default function StudioShell() {
           {services.map((service) => (
             <div className="overview-service-row" key={service.id}>
               <span className={"overview-service-icon overview-service-icon-" + service.accent}>
-                {service.id === "gateway" ? <Sparkles size={14} /> : service.id === "maivideo" ? <WandSparkles size={14} /> : service.id === "htmlvideo" ? <Play size={13} fill="currentColor" /> : <span className="overview-fb-letter">f</span>}
+                {service.id === "gateway" ? <Sparkles size={14} /> : <WandSparkles size={14} />}
               </span>
               <div><strong>{service.label}</strong><small>{(service.apiUrl || service.localUrl)?.replace(/^https?:\/\//, "") || "Service"}</small></div>
               <span className={"overview-service-state overview-state-" + service.status}><span />{serviceStatusLabel(service.status)}</span>
@@ -5697,7 +5838,7 @@ export default function StudioShell() {
             defaultValue={promptText}
             onInput={handlePromptInput}
             onBlur={handlePromptBlur}
-            placeholder={"Nhập một prompt duy nhất trên một dòng... tối đa 12.000 ký tự."}
+            placeholder={"Nhập một prompt duy nhất trên một dòng... tối đa 20.000 ký tự."}
             spellCheck="false"
           />
           <div className="prompt-toolbar">
@@ -6582,7 +6723,9 @@ export default function StudioShell() {
         <div className="queue-scope-note">
           {hasQueueClientFilter
             ? `Đang lọc trên ${combinedQueueJobs.length.toLocaleString("vi-VN")} tác vụ đã tải từ server.`
-            : `Thống kê hiển thị đúng toàn bộ hệ thống từ DB (${queueStatsReady ? Number(counts.total || 0).toLocaleString("vi-VN") : "—"} video). Đã tải ${combinedQueueJobs.length.toLocaleString("vi-VN")} tác vụ gần nhất — bấm “Tải thêm từ lịch sử” để xem các trang cũ hơn.`}
+            : debouncedQueueSearch
+              ? `Đang tìm kiếm “${debouncedQueueSearch}” trên toàn bộ DB (${queueStatsReady ? Number(counts.total || 0).toLocaleString("vi-VN") : "—"} video khớp). Đã tải ${combinedQueueJobs.length.toLocaleString("vi-VN")} kết quả.`
+              : `Thống kê hiển thị đúng toàn bộ hệ thống từ DB (${queueStatsReady ? Number(counts.total || 0).toLocaleString("vi-VN") : "—"} video). Đã tải ${combinedQueueJobs.length.toLocaleString("vi-VN")} tác vụ gần nhất — bấm “Tải thêm từ lịch sử” để xem các trang cũ hơn.`}
         </div>
         <div className="queue-summary-row">
           <div className="queue-summary"><span className="summary-dot dot-all" /><strong>{queueStatsReady ? counts.total : "—"}</strong><span>tổng</span></div>
@@ -6661,7 +6804,22 @@ export default function StudioShell() {
                           </div>
                         </td>
                         <td><div className="config-cell"><strong title={job.model || "Seedance 2.0 Fast"}>{job.source === "flow" ? flowVideoModelLabel(job.model) : job.model?.replace("seedance-", "Seedance ") || "Seedance 2.0 Fast"}</strong><span>{job.duration ? job.duration + "s" : "—"} · {job.ratio || ratio}</span>{job.videoMetadata?.duration ? <small className="actual-output">File: {Number(job.videoMetadata.duration).toFixed(1)}s · {job.videoMetadata.width}×{job.videoMetadata.height}</small> : null}{job.videoMetadata?.duration_mismatch ? <small className="actual-output duration-mismatch-output">Lệch thời lượng · đã tải để kiểm tra</small> : null}{job.videoMetadata?.watermark_removed === true ? <small className="actual-output watermark-removed-output">Đã xoá watermark khi tải</small> : job.videoMetadata?.watermark_free === true ? <small className="actual-output watermark-free-output">Bản gốc · không watermark</small> : job.videoMetadata?.watermark_free === false ? <small className="actual-output watermark-fallback-output">Chưa xác nhận watermark</small> : null}</div></td>
-                        <td className="queue-preview-cell">{job.videoUrl && job.status === "completed" ? <video className="queue-video-preview" src={job.videoUrl} controls preload="none" playsInline aria-label={"Preview video " + (job.source || "") + " " + (job.id || "")} /> : <span className="queue-preview-empty">{job.status === "downloading" ? "Đang tải 1080p" : isActiveJobStatus(job.status) ? "Đang tạo video" : "Chưa có preview"}</span>}</td>
+                        <td className="queue-preview-cell">
+                          {job.videoUrl && job.status === "completed" ? (
+                            <button
+                              type="button"
+                              className="queue-video-trigger"
+                              onClick={() => setQueueVideoPreviewJob(job)}
+                              title="Bấm để xem video"
+                              aria-label={"Xem video " + (job.source || "") + " " + (job.id || "")}
+                            >
+                              <Video size={14} />
+                              <span>Xem video</span>
+                            </button>
+                          ) : (
+                            <span className="queue-preview-empty">{job.status === "downloading" ? "Đang tải 1080p" : isActiveJobStatus(job.status) ? "Đang tạo video" : "Chưa có preview"}</span>
+                          )}
+                        </td>
                         <td><span className="time-cell">{formatDate(job.submittedAt)}</span></td>
                         <td><div>{renderStatus(job.status)}{job.error ? <small className="row-error" title={(job.failureCode ? "[" + job.failureCode + "] " : "") + job.error}>{job.failureCode ? "[" + job.failureCode + "] " : ""}{truncate(job.error, 46)}</small> : null}{job.status === "failed" && Number(job.retryCount || 0) > 0 ? <small className="row-retry-count">Đã tạo lại {Number(job.retryCount)} lần</small> : null}</div></td>
                         <td>{job.source === "dola" ? renderJobActions(job) : renderExternalJobActions(job)}</td>
@@ -6709,6 +6867,48 @@ export default function StudioShell() {
           )}
         </div>
         {jobInfo ? renderJobInfoModal() : null}
+        {queueVideoPreviewJob ? (
+          <div
+            className="queue-video-modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Xem trước video"
+            onClick={() => setQueueVideoPreviewJob(null)}
+          >
+            <div className="queue-video-modal" onClick={(event) => event.stopPropagation()}>
+              <div className="queue-video-modal-header">
+                <div className="queue-video-modal-title">
+                  <strong>{queueVideoPreviewJob.source === "muse" ? "Muse.ai" : queueVideoPreviewJob.source === "flow" ? "Google Flow" : "Seedance"}</strong>
+                  <span>{queueVideoPreviewJob.id}</span>
+                  {(queueVideoPreviewJob.duration || queueVideoPreviewJob.ratio) ? (
+                    <small>{[queueVideoPreviewJob.duration ? `${queueVideoPreviewJob.duration}s` : "", queueVideoPreviewJob.ratio || ""].filter(Boolean).join(" · ")}</small>
+                  ) : null}
+                </div>
+                <button
+                  type="button"
+                  className="queue-video-modal-close"
+                  onClick={() => setQueueVideoPreviewJob(null)}
+                  aria-label="Đóng xem video"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+              <video
+                className="queue-video-modal-player"
+                src={queueVideoPreviewJob.videoUrl}
+                controls
+                autoPlay
+                playsInline
+              />
+              <div className="queue-video-modal-footer">
+                <p title={queueVideoPreviewJob.prompt}>{truncate(queueVideoPreviewJob.prompt, 160)}</p>
+                <a className="button button-secondary" href={queueVideoPreviewJob.videoUrl} download target="_blank" rel="noreferrer">
+                  <Download size={14} /> Tải video
+                </a>
+              </div>
+            </div>
+          </div>
+        ) : null}
       </section>
     );
   }
@@ -6723,7 +6923,7 @@ export default function StudioShell() {
         <div className="service-grid">
           {services.map((service) => (
             <div className={"service-card service-card-" + service.accent} key={service.id}>
-              <div className="service-card-top"><div className={"service-logo service-logo-" + service.accent}>{service.id === "gateway" ? <Sparkles size={19} /> : service.id === "maivideo" ? <WandSparkles size={19} /> : service.id === "htmlvideo" ? <Play size={17} fill="currentColor" /> : <span className="fb-logo">f</span>}</div><div className={"service-state state-" + service.status}><span />{service.status === "online" ? "Online" : service.status === "degraded" ? "Degraded" : service.status === "unknown" ? "Đang kiểm tra" : "Offline"}</div></div>
+              <div className="service-card-top"><div className={"service-logo service-logo-" + service.accent}>{service.id === "gateway" ? <Sparkles size={19} /> : <WandSparkles size={19} />}</div><div className={"service-state state-" + service.status}><span />{service.status === "online" ? "Online" : service.status === "degraded" ? "Degraded" : service.status === "unknown" ? "Đang kiểm tra" : "Offline"}</div></div>
               <h3>{service.label}</h3><p>{service.description}</p>
               <div className="service-meta"><span><Server size={13} /> {service.apiUrl || service.localUrl || "Service"}</span>{service.latencyMs ? <span>{service.latencyMs}ms</span> : null}</div>
               {service.id === "gateway" && service.meta?.accounts ? <div className="service-statline"><span><strong>{service.meta.accounts}</strong> tài khoản</span><span><strong>{service.meta.pendingTasks || 0}</strong> pending</span></div> : null}
@@ -6737,7 +6937,7 @@ export default function StudioShell() {
         </div>
         <div className="tunnel-card">
           <div className="tunnel-card-icon"><Cloud size={20} /></div>
-          <div className="tunnel-card-copy"><div className="panel-kicker">CLOUDFLARE TUNNEL</div><h3>Thêm một hostname cho Dola Studio</h3><p>Origin bên dưới là đích nội bộ của tunnel. Request MaiVideo từ Dola dùng API production tại <code>https://maivideo.top</code>. Giữ các tunnel hiện tại cho <code>maivideo.top</code>, <code>html.maivideo.top</code> và <code>fb.maivideo.top</code>; route hostname mới về cổng 3007.</p></div>
+          <div className="tunnel-card-copy"><div className="panel-kicker">CLOUDFLARE TUNNEL</div><h3>Thêm một hostname cho Dola Studio</h3><p>Origin bên dưới là đích nội bộ của tunnel. Request MaiVideo từ Dola dùng API production tại <code>https://maivideo.top</code>. Giữ tunnel hiện tại cho <code>maivideo.top</code>; route hostname mới về cổng 3007.</p></div>
           <div className="tunnel-command"><div><span>Origin</span><strong>http://127.0.0.1:3007</strong></div><button onClick={copyGatewayCommand}>{copied ? <Check size={15} /> : <Copy size={15} />}</button></div>
         </div>
       </section>
@@ -7092,6 +7292,36 @@ export default function StudioShell() {
                               ? "Flow chưa đăng nhập"
                               : "Flow chưa xác minh"}
                       </small>
+                      {account.flow_enabled === true ? (
+                        <div className="account-flow-subswitches">
+                          <label
+                            className={"account-flow-subswitch" + (account.flow_image_enabled === false ? " account-flow-subswitch-off" : "")}
+                            title={account.flow_image_enabled === false ? (account.flow_image_disabled_reason || "Tạo ảnh Flow đang tắt") : "Cho phép tạo ảnh Google Flow"}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={account.flow_image_enabled !== false}
+                              disabled={accountLocked || accountsFlowUpdating}
+                              onChange={(event) => setAccountFlowImageEnabled(account.name, event.target.checked)}
+                              aria-label={"Tạo ảnh Flow: " + (account.email || account.name)}
+                            />
+                            <span>Ảnh Flow</span>
+                          </label>
+                          <label
+                            className={"account-flow-subswitch" + (account.flow_video_enabled === false ? " account-flow-subswitch-off" : "")}
+                            title={account.flow_video_enabled === false ? (account.flow_video_disabled_reason || "Tạo video Flow đang tắt") : "Cho phép tạo video Google Flow"}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={account.flow_video_enabled !== false}
+                              disabled={accountLocked || accountsFlowUpdating}
+                              onChange={(event) => setAccountFlowVideoEnabled(account.name, event.target.checked)}
+                              aria-label={"Tạo video Flow: " + (account.email || account.name)}
+                            />
+                            <span>Video Flow</span>
+                          </label>
+                        </div>
+                      ) : null}
                     </td>
                     <td><div className="account-actions"><button type="button" className="mini-action mini-action-profile" onClick={() => profileOpen ? closeAccountProfile(account.name) : openAccountProfile(account.name)} disabled={loginBusy || accountsBulkDeleting || accountsBulkScheduling || accountsBulkSessionRelogin || verifying || profileActionBusy || sessionReloginBusy}>{profileActionBusy ? (profileOpen ? "Đang đóng..." : "Đang mở...") : profileOpen ? "Đóng profile" : "Mở profile"}</button><button type="button" className="mini-action mini-action-danger" onClick={() => deleteAccount(account.name, account.email || account.name)} disabled={accountLocked}>Xóa</button></div></td>
                   </tr>

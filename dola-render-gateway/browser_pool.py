@@ -265,6 +265,11 @@ class BrowserPool:
         # windows at once.
         self._relogin_lock = asyncio.Lock()
         self._relogin_last_finished = 0.0
+        self._account_names_cache: list[str] | None = None
+        self._account_names_cache_at: float = 0.0
+        self._account_names_cache_mtime_ns: int | None = None
+        self._account_names_cache_ttl: float = 5.0
+        self._account_names_lock = threading.Lock()
         self._db_lock = threading.RLock()
         self._conn = sqlite3.connect(
             db_path, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000, check_same_thread=False
@@ -330,6 +335,10 @@ class BrowserPool:
                 muse_disabled_reason TEXT DEFAULT '',
                 flow_enabled INTEGER DEFAULT 0,
                 flow_disabled_reason TEXT DEFAULT '',
+                flow_image_enabled INTEGER DEFAULT 1,
+                flow_image_disabled_reason TEXT DEFAULT '',
+                flow_video_enabled INTEGER DEFAULT 1,
+                flow_video_disabled_reason TEXT DEFAULT '',
                 flow_login_ok INTEGER,
                 flow_login_checked_at REAL DEFAULT 0,
                 muse_login_ok INTEGER,
@@ -361,6 +370,10 @@ class BrowserPool:
             ("muse_disabled_reason", "TEXT DEFAULT ''"),
             ("flow_enabled", "INTEGER DEFAULT 0"),
             ("flow_disabled_reason", "TEXT DEFAULT ''"),
+            ("flow_image_enabled", "INTEGER DEFAULT 1"),
+            ("flow_image_disabled_reason", "TEXT DEFAULT ''"),
+            ("flow_video_enabled", "INTEGER DEFAULT 1"),
+            ("flow_video_disabled_reason", "TEXT DEFAULT ''"),
             ("flow_login_ok", "INTEGER"),
             ("flow_login_checked_at", "REAL DEFAULT 0"),
             ("muse_login_ok", "INTEGER"),
@@ -647,18 +660,44 @@ class BrowserPool:
 
     # ===== Account Discovery & Metadata =====
 
-    def list_account_names(self) -> list[str]:
-        if not self.accounts_dir.exists():
+    def invalidate_account_names_cache(self):
+        with self._account_names_lock:
+            self._account_names_cache = None
+            self._account_names_cache_at = 0.0
+            self._account_names_cache_mtime_ns = None
+
+    def list_account_names(self, *, force_refresh: bool = False) -> list[str]:
+        try:
+            mtime_ns = os.stat(self.accounts_dir).st_mtime_ns
+        except OSError:
+            with self._account_names_lock:
+                self._account_names_cache = []
+                self._account_names_cache_at = time.monotonic()
+                self._account_names_cache_mtime_ns = None
             return []
+        now = time.monotonic()
+        with self._account_names_lock:
+            if (
+                not force_refresh
+                and self._account_names_cache is not None
+                and mtime_ns == self._account_names_cache_mtime_ns
+                and (now - self._account_names_cache_at) < self._account_names_cache_ttl
+            ):
+                return list(self._account_names_cache)
         try:
             with os.scandir(self.accounts_dir) as entries:
-                return sorted(
+                names = sorted(
                     entry.name
                     for entry in entries
                     if not entry.name.startswith(".") and entry.is_dir()
                 )
         except OSError:
             return []
+        with self._account_names_lock:
+            self._account_names_cache = list(names)
+            self._account_names_cache_at = time.monotonic()
+            self._account_names_cache_mtime_ns = mtime_ns
+        return names
 
     def has_account(self, name: str) -> bool:
         profile = str(name or "").strip()
@@ -1209,6 +1248,18 @@ class BrowserPool:
             "muse_disabled_reason": str(m["muse_disabled_reason"] or "") if m else "",
             "flow_enabled": bool(m["flow_enabled"]) if m else False,
             "flow_disabled_reason": str(m["flow_disabled_reason"] or "") if m else "",
+            "flow_image_enabled": (
+                bool(m["flow_image_enabled"])
+                if m and m["flow_image_enabled"] is not None
+                else True
+            ),
+            "flow_image_disabled_reason": str(m["flow_image_disabled_reason"] or "") if m else "",
+            "flow_video_enabled": (
+                bool(m["flow_video_enabled"])
+                if m and m["flow_video_enabled"] is not None
+                else True
+            ),
+            "flow_video_disabled_reason": str(m["flow_video_disabled_reason"] or "") if m else "",
             "flow_login_ok": (
                 bool(m["flow_login_ok"])
                 if m and m["flow_login_ok"] is not None
@@ -1407,8 +1458,36 @@ class BrowserPool:
     @_serialized_db
     def set_flow_enabled(self, name: str, enabled: bool, reason: str = ""):
         self._ensure_meta(name)
+        if enabled:
+            self._conn.execute(
+                "UPDATE accounts_meta "
+                "SET flow_enabled=1, flow_disabled_reason='', "
+                "flow_image_enabled=1, flow_image_disabled_reason='', "
+                "flow_video_enabled=1, flow_video_disabled_reason='' "
+                "WHERE name=?",
+                (name,),
+            )
+        else:
+            self._conn.execute(
+                "UPDATE accounts_meta SET flow_enabled=0, flow_disabled_reason=? WHERE name=?",
+                (str(reason or "")[:500], name),
+            )
+        self._conn.commit()
+
+    @_serialized_db
+    def set_flow_image_enabled(self, name: str, enabled: bool, reason: str = ""):
+        self._ensure_meta(name)
         self._conn.execute(
-            "UPDATE accounts_meta SET flow_enabled=?, flow_disabled_reason=? WHERE name=?",
+            "UPDATE accounts_meta SET flow_image_enabled=?, flow_image_disabled_reason=? WHERE name=?",
+            (1 if enabled else 0, "" if enabled else str(reason or "")[:500], name),
+        )
+        self._conn.commit()
+
+    @_serialized_db
+    def set_flow_video_enabled(self, name: str, enabled: bool, reason: str = ""):
+        self._ensure_meta(name)
+        self._conn.execute(
+            "UPDATE accounts_meta SET flow_video_enabled=?, flow_video_disabled_reason=? WHERE name=?",
             (1 if enabled else 0, "" if enabled else str(reason or "")[:500], name),
         )
         self._conn.commit()
@@ -1423,12 +1502,28 @@ class BrowserPool:
         self._conn.commit()
 
     @_serialized_db
-    def set_muse_login_status(self, name: str, logged_in: bool):
+    def set_muse_login_status(self, name: str, logged_in: bool, reason: str = ""):
         self._ensure_meta(name)
-        self._conn.execute(
-            "UPDATE accounts_meta SET muse_login_ok=?, muse_login_checked_at=? WHERE name=?",
-            (1 if logged_in else 0, time.time(), name),
-        )
+        now = time.time()
+        if logged_in:
+            self._conn.execute(
+                "UPDATE accounts_meta SET muse_login_ok=1, muse_login_checked_at=? WHERE name=?",
+                (now, name),
+            )
+        else:
+            fallback_reason = str(
+                reason or "Phiên đăng nhập Muse đã hết hạn hoặc bị đăng xuất."
+            )[:500]
+            self._conn.execute(
+                "UPDATE accounts_meta "
+                "SET muse_login_ok=0, muse_login_checked_at=?, muse_enabled=0, "
+                "muse_disabled_reason=CASE "
+                "WHEN ? != '' THEN ? "
+                "WHEN COALESCE(muse_disabled_reason, '') != '' THEN muse_disabled_reason "
+                "ELSE ? END "
+                "WHERE name=?",
+                (now, str(reason or "")[:500], str(reason or "")[:500], fallback_reason, name),
+            )
         self._conn.commit()
 
     @_serialized_db
@@ -1492,6 +1587,7 @@ class BrowserPool:
             self._conn.rollback()
             shutil.rmtree(profile_dir, ignore_errors=True)
             raise
+        self.invalidate_account_names_cache()
         self._availability_event.set()
         return profile_dir
 
@@ -1694,6 +1790,7 @@ class BrowserPool:
                 known.discard(name)
         if trash_dir is not None and trash_dir.exists():
             shutil.rmtree(trash_dir, ignore_errors=True)
+        self.invalidate_account_names_cache()
 
     def account_lock(self, name: str) -> asyncio.Lock:
         """Returns the shared in-process lock for a persistent profile."""
@@ -1736,6 +1833,7 @@ class BrowserPool:
                     backup.rename(target)
                 raise
             finally:
+                self.invalidate_account_names_cache()
                 # Only remove the backup after the new profile is in place.
                 # If an install/restore fails, leave the backup for manual
                 # recovery instead of silently deleting the last good session.

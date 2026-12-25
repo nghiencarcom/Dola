@@ -52,6 +52,74 @@ class FlowAndMuseBlockHandlingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(code, "FLOW_RATE_LIMITED")
         self.assertIn("too many requests", excerpt.lower())
 
+    async def test_flow_classifies_vietnamese_failure_and_rate_limit_and_ignores_baseline(self):
+        before = server._flow_video_failure_match_counts("Google Flow", "")[1]
+
+        err_page = self._make_page_with_text(
+            "Google Flow",
+            ["Đã xảy ra lỗi. Vui lòng thử lại."],
+        )
+        code_err, excerpt_err = await server._flow_new_generation_failure_classified(
+            err_page, "một con mèo", before
+        )
+        self.assertEqual(code_err, "FLOW_GENERATION_REFUSED")
+        self.assertIn("xảy ra lỗi", excerpt_err.lower())
+
+        err2_page = self._make_page_with_text("Có lỗi xảy ra khi tải ảnh.")
+        code_err2, excerpt_err2 = await server._flow_new_generation_failure_classified(
+            err2_page, "một cái cây", before
+        )
+        self.assertEqual(code_err2, "FLOW_GENERATION_REFUSED")
+        self.assertIn("có lỗi xảy ra", excerpt_err2.lower())
+
+        busy_page = self._make_page_with_text(
+            "Google Flow",
+            ["Hệ thống đang bận. Vui lòng thử lại sau ít phút."],
+        )
+        code_busy, excerpt_busy = await server._flow_new_generation_failure_classified(
+            busy_page, "một bông hoa", before
+        )
+        self.assertEqual(code_busy, "FLOW_RATE_LIMITED")
+        self.assertIn("đang bận", excerpt_busy.lower())
+
+        # Baseline error text already present before submission must be ignored.
+        baseline_with_err = server._flow_video_failure_match_counts(
+            "Google Flow Đã xảy ra lỗi. Vui lòng thử lại.", ""
+        )[1]
+        code_same, excerpt_same = await server._flow_new_generation_failure_classified(
+            err_page, "một con mèo", baseline_with_err
+        )
+        self.assertEqual(code_same, "")
+        self.assertEqual(excerpt_same, "")
+
+    async def test_flow_save_image_falls_back_to_page_fetch(self):
+        import base64
+        from io import BytesIO
+        from unittest.mock import patch
+        from PIL import Image
+
+        buf = BytesIO()
+        Image.new("RGB", (128, 128), (12, 34, 56)).save(buf, format="PNG")
+        encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        page = Mock()
+        page.evaluate = AsyncMock(return_value={"data": encoded, "type": "image/png"})
+        context = Mock()
+        context.request = Mock()
+        context.request.get = AsyncMock(side_effect=RuntimeError("context request failed"))
+
+        with tempfile.TemporaryDirectory() as tmpdir, \
+             patch.object(server.config, "DOWNLOAD_DIR", tmpdir), \
+             patch.object(server.config, "PUBLIC_BASE", "http://127.0.0.1:8200"):
+            task_id = "c" * 32
+            saved_url = await server._flow_save_image(
+                page, context, "https://example.com/signed-image.png", task_id
+            )
+            self.assertEqual(saved_url, f"http://127.0.0.1:8200/videos/flow-image-{task_id}.png")
+            self.assertTrue((Path(tmpdir) / f"flow-image-{task_id}.png").is_file())
+            context.request.get.assert_awaited_once()
+            page.evaluate.assert_awaited_once()
+
     async def test_flow_classifies_network_and_auth_exceptions(self):
         self.assertEqual(
             server._classify_flow_exception_code(RuntimeError("Profile Google chưa đăng nhập Flow")),
